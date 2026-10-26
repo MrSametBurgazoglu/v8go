@@ -2684,7 +2684,7 @@ Intercepted invoke(const PropertyCallbackInfo<T>& info,
     return Intercepted::kNo;
   }
   Isolate* iso = info.GetIsolate();
-  ValuePtr val = callInterceptor(iso, info.HolderV2(), args, argc, ctx_ref, ctx,
+  ValuePtr val = callInterceptor(iso, info.Holder(), args, argc, ctx_ref, ctx,
                                  callback_ref);
   if (iso->HasPendingException()) {
     return Intercepted::kYes;
@@ -2792,14 +2792,14 @@ Intercepted indexedGetter(uint32_t index,
 
 Intercepted namedSetter(Local<Name> name,
                         Local<Value> value,
-                        const PropertyCallbackInfo<void>& info) {
+                        const PropertyCallbackInfo<Boolean>& info) {
   Local<Value> args[2] = {name, value};
   return booleanResult(info, kOpSetter, args, 2);
 }
 
 Intercepted indexedSetter(uint32_t index,
                           Local<Value> value,
-                          const PropertyCallbackInfo<void>& info) {
+                          const PropertyCallbackInfo<Boolean>& info) {
   Local<Value> args[2] = {indexKey(info.GetIsolate(), index), value};
   return booleanResult(info, kOpSetter, args, 2);
 }
@@ -2828,14 +2828,14 @@ Intercepted indexedDeleter(uint32_t index,
 
 Intercepted namedDefiner(Local<Name> name,
                          const PropertyDescriptor& desc,
-                         const PropertyCallbackInfo<void>& info) {
+                         const PropertyCallbackInfo<Boolean>& info) {
   Local<Value> args[2] = {name, interceptorDescriptorObject(info.GetIsolate(), desc)};
   return booleanResult(info, kOpDefiner, args, 2);
 }
 
 Intercepted indexedDefiner(uint32_t index,
                            const PropertyDescriptor& desc,
-                           const PropertyCallbackInfo<void>& info) {
+                           const PropertyCallbackInfo<Boolean>& info) {
   Local<Value> args[2] = {indexKey(info.GetIsolate(), index),
                           interceptorDescriptorObject(info.GetIsolate(), desc)};
   return booleanResult(info, kOpDefiner, args, 2);
@@ -2860,7 +2860,7 @@ void enumerator(const PropertyCallbackInfo<Array>& info) {
     return;
   }
   Isolate* iso = info.GetIsolate();
-  ValuePtr val = callInterceptor(iso, info.HolderV2(), nullptr, 0, ctx_ref, ctx,
+  ValuePtr val = callInterceptor(iso, info.Holder(), nullptr, 0, ctx_ref, ctx,
                                  callback_ref);
   if (val == nullptr) {
     return;
@@ -3180,7 +3180,7 @@ Intercepted xoNamedGetter(Local<Name> name,
 }
 Intercepted xoNamedSetter(Local<Name> name,
                           Local<Value> value,
-                          const PropertyCallbackInfo<void>& info) {
+                          const PropertyCallbackInfo<Boolean>& info) {
   return xoSet(info.GetIsolate(), info.Holder(), name, value);
 }
 Intercepted xoNamedQuery(Local<Name> name,
@@ -3198,7 +3198,7 @@ Intercepted xoIndexedGetter(uint32_t index,
 }
 Intercepted xoIndexedSetter(uint32_t index,
                             Local<Value> value,
-                            const PropertyCallbackInfo<void>& info) {
+                            const PropertyCallbackInfo<Boolean>& info) {
   Isolate* iso = info.GetIsolate();
   return xoSet(iso, info.Holder(), Integer::NewFromUnsigned(iso, index), value);
 }
@@ -3213,7 +3213,7 @@ Intercepted xoNamedDescriptor(Local<Name> name,
 }
 Intercepted xoNamedDefiner(Local<Name> name,
                            const PropertyDescriptor& desc,
-                           const PropertyCallbackInfo<void>& info) {
+                           const PropertyCallbackInfo<Boolean>& info) {
   return xoDefine(info.GetIsolate(), info.Holder(), name, desc);
 }
 Intercepted xoIndexedDescriptor(uint32_t index,
@@ -3224,7 +3224,7 @@ Intercepted xoIndexedDescriptor(uint32_t index,
 }
 Intercepted xoIndexedDefiner(uint32_t index,
                              const PropertyDescriptor& desc,
-                             const PropertyCallbackInfo<void>& info) {
+                             const PropertyCallbackInfo<Boolean>& info) {
   Isolate* iso = info.GetIsolate();
   return xoDefine(iso, info.Holder(), Integer::NewFromUnsigned(iso, index),
                   desc);

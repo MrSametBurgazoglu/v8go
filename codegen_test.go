@@ -101,7 +101,10 @@ func TestCodeGenerationCheck(t *testing.T) {
 	if v, err := ctx.RunScript(`var a = [1]; eval(a) === a`, "e.js"); err != nil || !v.Boolean() {
 		t.Errorf("eval of a plain object stays the identity: %v %v", v, err)
 	}
-	if v, err := ctx.RunScript(`Object.getPrototypeOf(trusted).toString = function () { return 'return 7'; }; new Function(trusted)()`, "f.js"); err != nil || v.Integer() != 7 {
+	// Each code-like argument of the Function constructor is the text the
+	// check names for it (V8 15.6; 14.7 stringified it itself), as Blink
+	// hands V8 a TrustedScript's data: the body here is "40+2".
+	if v, err := ctx.RunScript(`Object.getPrototypeOf(trusted).toString = function () { return 'return 7'; }; String(new Function(trusted))`, "f.js"); err != nil || !strings.Contains(v.String(), "\n40+2\n") {
 		t.Errorf("Function constructor from a code-like argument: %v %v", v, err)
 	}
 	if got := strings.Join(seen, "|"); !strings.HasPrefix(got, "1+1|2+2|code-like|object|") || !strings.Contains(got, "function:") {

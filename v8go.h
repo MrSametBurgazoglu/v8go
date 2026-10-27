@@ -758,6 +758,7 @@ const char* Version();
 extern void SetFlags(const char* flags);
 extern int IsolatePumpMessageLoop(IsolatePtr iso);
 extern int IsolateEnteredOrMicrotaskContextRef(IsolatePtr iso);
+extern int IsolateIncumbentContextRef(IsolatePtr iso);
 extern void IsolateLowMemoryNotification(IsolatePtr iso);
 extern void IsolateClearKeptObjects(IsolatePtr iso);
 extern void ValueSetWeak(ValuePtr ptr);

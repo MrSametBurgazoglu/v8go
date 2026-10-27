@@ -4997,6 +4997,22 @@ int IsolateEnteredOrMicrotaskContextRef(IsolatePtr iso) {
   return ref_val.As<Integer>()->Value();
 }
 
+int IsolateIncumbentContextRef(IsolatePtr iso) {
+  ISOLATE_SCOPE(iso);
+  if (!iso->InContext()) {
+    return 0;
+  }
+  Local<Context> context = iso->GetIncumbentContext();
+  if (context.IsEmpty()) {
+    return 0;
+  }
+  Local<Value> ref_val = context->GetEmbedderData(1);
+  if (ref_val.IsEmpty() || !ref_val->IsInt32()) {
+    return 0;
+  }
+  return ref_val.As<Integer>()->Value();
+}
+
 // Runs one foreground task the platform holds for this isolate, if any:
 // what V8's own background work — asynchronous WebAssembly compilation,
 // streaming, GC finalisation callbacks — posts back to the isolate's thread.

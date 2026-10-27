@@ -585,6 +585,19 @@ func (i *Isolate) EnteredOrMicrotaskContextRef() int {
 	return int(C.IsolateEnteredOrMicrotaskContextRef(i.ptr))
 }
 
+// IncumbentContextRef is the Ref of the incumbent realm: the context of the
+// topmost script function on the stack that the embedder did not author, or,
+// with none, the context the embedder last entered. Called from a callback it
+// names the realm whose code made the call -- what HTML's postMessage records
+// as the event's source -- where EnteredOrMicrotaskContextRef names the realm
+// that started the whole chain. 0 when no context is entered.
+func (i *Isolate) IncumbentContextRef() int {
+	if i.ptr == nil {
+		return 0
+	}
+	return int(C.IsolateIncumbentContextRef(i.ptr))
+}
+
 // LowMemoryNotification asks V8 for a full garbage collection now — a
 // Mark-Compact, the answer to a low-memory signal. It is what a test that
 // asserts something was collected needs, without --expose-gc and its `gc`

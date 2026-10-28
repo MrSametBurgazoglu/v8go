@@ -59,3 +59,40 @@ func TestDynamicImportResolverSeesAttributes(t *testing.T) {
 		t.Errorf("resolver saw %+v", seen)
 	}
 }
+
+// A registry module that does not compile is a module script with a parse
+// error: every import() of it rejects with the same SyntaxError object, and
+// registering new source under the key retires it.
+func TestDynamicImportRethrowsTheSameParseError(t *testing.T) {
+	iso := v8.NewIsolate()
+	defer iso.Dispose()
+	ctx := v8.NewContext(iso)
+	defer ctx.Close()
+
+	ctx.RegisterModule("bad.js", `export const = ;`)
+	if _, err := ctx.RunScript(`
+		globalThis.errors = [];
+		const keep = (p) => p.then(() => errors.push('ok'), e => errors.push(e));
+		keep(import('bad.js'));
+		keep(import('bad.js'));
+	`, "main.js"); err != nil {
+		t.Fatal(err)
+	}
+	iso.PerformMicrotaskCheckpoint()
+	got, err := ctx.RunScript(`errors.length + ':' + (errors[0] instanceof SyntaxError) + ':' + (errors[0] === errors[1])`, "read.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.String() != "2:true:true" {
+		t.Errorf("two imports of a module that does not parse: %s, want 2:true:true", got.String())
+	}
+
+	ctx.RegisterModule("bad.js", `export const fixed = 1;`)
+	if _, err := ctx.RunScript(`import('bad.js').then(m => globalThis.fixed = m.fixed, e => globalThis.fixed = String(e))`, "again.js"); err != nil {
+		t.Fatal(err)
+	}
+	iso.PerformMicrotaskCheckpoint()
+	if fixed, _ := ctx.RunScript(`String(globalThis.fixed)`, "read2.js"); fixed.String() != "1" {
+		t.Errorf("re-registered module: %s, want 1", fixed.String())
+	}
+}

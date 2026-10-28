@@ -104,6 +104,12 @@ struct m_ctx {
   // rspack bundles do, to reach their own runtime) re-entered without bound
   // until the heap was gone.
   std::unordered_map<std::string, Global<Module>> moduleRecords;
+  // The parse error of a registry module that did not compile, kept as the
+  // module map keeps a module script's error to rethrow: every import() of
+  // it rejects with the same SyntaxError object (HTML's "module script with
+  // a parse error"; html/semantics/scripting-1/the-script-element/module/
+  // dynamic-import/dynamic-imports-script-error.html).
+  std::unordered_map<std::string, Global<Value>> moduleCompileErrors;
   Persistent<Context> ptr;
   long nextValId;
   // use_depth counts the C frames on the stack that are working in this
@@ -727,11 +733,26 @@ static Local<Value> caughtOrError(Isolate* iso, TryCatch& try_catch) {
 static MaybeLocal<Promise> evaluateDynamicImport(
     Local<Context> context, Local<Promise::Resolver> resolver,
     Local<String> specifier, TryCatch& try_catch) {
+  Isolate* compile_iso = Isolate::GetCurrent();
+  m_ctx* compile_ctx = recoverModuleContext(context);
+  std::string compile_key;
+  if (compile_ctx != nullptr) {
+    String::Utf8Value key_utf8(compile_iso, specifier);
+    compile_key = *key_utf8 ? *key_utf8 : "";
+    auto failed = compile_ctx->moduleCompileErrors.find(compile_key);
+    if (failed != compile_ctx->moduleCompileErrors.end()) {
+      resolver->Reject(context, failed->second.Get(compile_iso)).Check();
+      return resolver->GetPromise();
+    }
+  }
   Local<Module> module;
   if (!compileRegistryModule(context, specifier).ToLocal(&module)) {
-    resolver
-        ->Reject(context, caughtOrError(Isolate::GetCurrent(), try_catch))
-        .Check();
+    Local<Value> failure = caughtOrError(compile_iso, try_catch);
+    if (compile_ctx != nullptr && try_catch.HasCaught() &&
+        compile_ctx->modules.find(compile_key) != compile_ctx->modules.end()) {
+      compile_ctx->moduleCompileErrors[compile_key].Reset(compile_iso, failure);
+    }
+    resolver->Reject(context, failure).Check();
     return resolver->GetPromise();
   }
 
@@ -1137,6 +1158,11 @@ void ContextRegisterModule(ContextPtr ctx, const char* specifier,
   if (record != ctx->moduleRecords.end()) {
     record->second.Reset();
     ctx->moduleRecords.erase(record);
+  }
+  auto failed = ctx->moduleCompileErrors.find(specifier);
+  if (failed != ctx->moduleCompileErrors.end()) {
+    failed->second.Reset();
+    ctx->moduleCompileErrors.erase(failed);
   }
 }
 
@@ -3474,6 +3500,10 @@ void ContextFree(ContextPtr ctx) {
     record.second.Reset();
   }
   ctx->moduleRecords.clear();
+  for (auto& failed : ctx->moduleCompileErrors) {
+    failed.second.Reset();
+  }
+  ctx->moduleCompileErrors.clear();
 
   // Freed from inside a frame still working in it: that frame writes through
   // the struct on its way out, so it outlives the free until the frame leaves.

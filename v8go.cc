@@ -795,6 +795,13 @@ static MaybeLocal<Promise> evaluateDynamicImport(
           .Check();
       return resolver->GetPromise();
     }
+    // The evaluation's own promise is the module's, not the page's: its
+    // rejection is handed to import()'s promise, which the page handles or
+    // not. Left unhandled it raised a second, unhandled rejection the page
+    // never made (testharness reports it as a harness error).
+    if (evaluation->IsPromise()) {
+      evaluation.As<Promise>()->MarkAsHandled();
+    }
     if (module->GetStatus() == Module::kErrored) {
       resolver->Reject(context, module->GetException()).Check();
       return resolver->GetPromise();

@@ -96,3 +96,31 @@ func TestDynamicImportRethrowsTheSameParseError(t *testing.T) {
 		t.Errorf("re-registered module: %s, want 1", fixed.String())
 	}
 }
+
+// A module that throws rejects import() and nothing else: its evaluation
+// promise is not a second, unhandled rejection.
+func TestDynamicImportEvaluationErrorIsHandledOnce(t *testing.T) {
+	iso := v8.NewIsolate()
+	defer iso.Dispose()
+	ctx := v8.NewContext(iso)
+	defer ctx.Close()
+
+	unhandled := 0
+	iso.SetPromiseRejectHandler(func(msg v8.PromiseRejectMessage) {
+		switch msg.Event {
+		case v8.PromiseRejectWithNoHandler:
+			unhandled++
+		case v8.PromiseHandlerAddedAfterReject:
+			unhandled--
+		}
+	})
+	ctx.RegisterModule("throws.js", `throw new Error("boom");`)
+	if _, err := ctx.RunScript(`import('throws.js').catch(e => globalThis.caught = e.message)`, "main.js"); err != nil {
+		t.Fatal(err)
+	}
+	iso.PerformMicrotaskCheckpoint()
+	caught, _ := ctx.RunScript(`String(globalThis.caught)`, "read.js")
+	if caught.String() != "boom" || unhandled != 0 {
+		t.Errorf("caught %s with %d unhandled rejections, want boom and 0", caught.String(), unhandled)
+	}
+}

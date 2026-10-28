@@ -803,6 +803,9 @@ extern int SnapshotCreatorAddTemplate(IsolatePtr iso, TemplatePtr tmpl);
 extern int SnapshotCreatorAddContext(IsolatePtr iso, ContextPtr ctx);
 extern char* SnapshotCreatorCreateBlob(IsolatePtr iso, int* size);
 extern IsolatePtr NewIsolateFromSnapshot(const char* data, int size);
+extern IsolatePtr NewIsolateFromSnapshotWithOptions(const char* data,
+                                                    int size,
+                                                    IsolateOptions opts);
 extern TemplatePtr IsolateSnapshotTemplate(IsolatePtr iso, int index, int function);
 extern ContextPtr NewContextFromSnapshot(IsolatePtr iso,
                                          int index,

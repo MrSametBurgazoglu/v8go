@@ -1776,6 +1776,8 @@ int ObjectTemplateInternalFieldCount(TemplatePtr ptr) {
 }
 
 static void FunctionTemplateCallback(const FunctionCallbackInfo<Value>& info);
+static void CallAsFunctionTemplateCallback(
+    const FunctionCallbackInfo<Value>& info);
 
 void ObjectTemplateSetCodeLike(TemplatePtr ptr) {
   LOCAL_TEMPLATE(ptr);
@@ -1796,7 +1798,7 @@ void ObjectTemplateSetCallAsFunctionHandler(TemplatePtr ptr, int callback_ref) {
 
   Local<Integer> cbData = Integer::New(iso, callback_ref);
   Local<ObjectTemplate> obj_tmpl = tmpl.As<ObjectTemplate>();
-  obj_tmpl->SetCallAsFunctionHandler(FunctionTemplateCallback, cbData);
+  obj_tmpl->SetCallAsFunctionHandler(CallAsFunctionTemplateCallback, cbData);
 }
 
 /********** FunctionTemplate **********/
@@ -1811,7 +1813,45 @@ static const int64_t kNoInternalField = -(int64_t(1) << 40);
 // first entry. Must match noCallback in snapshot.go.
 static const int kNoCallback = std::numeric_limits<int>::min();
 
+// tableContextRef is the context whose callback table a table reference
+// (a negative one, snapshot.go) is looked up in: the realm the callback
+// belongs to. For a function that is the current context, which V8 enters
+// before it calls an API function; an interceptor or a call-as-function
+// handler runs in the realm of whoever reached it, so there it is the
+// creation context of the object it is on. ctx_ref when that cannot be told.
+static int tableContextRef(Isolate* iso, Local<Value> holder, int ctx_ref) {
+  if (holder.IsEmpty() || !holder->IsObject()) {
+    return ctx_ref;
+  }
+  Local<Context> creation;
+  if (!holder.As<Object>()->GetCreationContext(iso).ToLocal(&creation)) {
+    return ctx_ref;
+  }
+  Local<Value> ref_val = creation->GetEmbedderData(1);
+  if (ref_val.IsEmpty() || !ref_val->IsInt32()) {
+    return ctx_ref;
+  }
+  return ref_val.As<Integer>()->Value();
+}
+
+static void functionCallback(const FunctionCallbackInfo<Value>& info,
+                             bool receiverRealm);
+
 static void FunctionTemplateCallback(const FunctionCallbackInfo<Value>& info) {
+  functionCallback(info, false);
+}
+
+// CallAsFunctionTemplateCallback is FunctionTemplateCallback for an object
+// made callable (ObjectTemplateSetCallAsFunctionHandler): V8 does not enter
+// the object's realm to call it, so a table reference is resolved in the
+// receiver's.
+static void CallAsFunctionTemplateCallback(
+    const FunctionCallbackInfo<Value>& info) {
+  functionCallback(info, true);
+}
+
+static void functionCallback(const FunctionCallbackInfo<Value>& info,
+                             bool receiverRealm) {
   Isolate* iso = info.GetIsolate();
   ISOLATE_SCOPE(iso);
 
@@ -1898,8 +1938,12 @@ static void FunctionTemplateCallback(const FunctionCallbackInfo<Value>& info) {
     }
   }
 
-  ValuePtr val = goFunctionCallback(ctx_ref, callback_ref, thisAndArgs,
-                                    args_count, this_field0);
+  int table_ref = ctx_ref;
+  if (receiverRealm && callback_ref < 0 && callback_ref != kNoCallback) {
+    table_ref = tableContextRef(iso, info.This(), ctx_ref);
+  }
+  ValuePtr val = goFunctionCallbackIn(ctx_ref, table_ref, callback_ref,
+                                      thisAndArgs, args_count, this_field0);
   if (val != nullptr) {
     info.GetReturnValue().Set(val->ptr.Get(iso));
 
@@ -2638,7 +2682,8 @@ bool interceptorContext(const PropertyCallbackInfo<T>& info,
                         InterceptorOp op,
                         int* ctx_ref,
                         m_ctx** ctx,
-                        int* callback_ref) {
+                        int* callback_ref,
+                        int* table_ref) {
   *callback_ref = interceptorRef(info.Data(), op);
   if (*callback_ref == kNoCallback) {
     return false;
@@ -2654,6 +2699,10 @@ bool interceptorContext(const PropertyCallbackInfo<T>& info,
   }
   *ctx_ref = ref_val.As<Integer>()->Value();
   *ctx = goContext(*ctx_ref);
+  *table_ref = *ctx_ref;
+  if (*callback_ref < 0) {
+    *table_ref = tableContextRef(iso, info.Holder(), *ctx_ref);
+  }
   return *ctx != nullptr;
 }
 
@@ -2668,7 +2717,8 @@ ValuePtr callInterceptor(Isolate* iso,
                          int argc,
                          int ctx_ref,
                          m_ctx* ctx,
-                         int callback_ref) {
+                         int callback_ref,
+                         int table_ref) {
   ContextUse ctx_use(ctx);
   m_value* _this = new m_value;
   _this->id = 0;
@@ -2697,8 +2747,8 @@ ValuePtr callInterceptor(Isolate* iso,
       }
     }
   }
-  return goFunctionCallback(ctx_ref, callback_ref, thisAndArgs, argc,
-                            this_field0);
+  return goFunctionCallbackIn(ctx_ref, table_ref, callback_ref, thisAndArgs,
+                              argc, this_field0);
 }
 
 // invoke runs one operation's callback and answers its result, or an empty
@@ -2711,14 +2761,14 @@ Intercepted invoke(const PropertyCallbackInfo<T>& info,
                    Local<Value>* args,
                    int argc,
                    Local<Value>* out) {
-  int ctx_ref, callback_ref;
+  int ctx_ref, callback_ref, table_ref;
   m_ctx* ctx;
-  if (!interceptorContext(info, op, &ctx_ref, &ctx, &callback_ref)) {
+  if (!interceptorContext(info, op, &ctx_ref, &ctx, &callback_ref, &table_ref)) {
     return Intercepted::kNo;
   }
   Isolate* iso = info.GetIsolate();
   ValuePtr val = callInterceptor(iso, info.Holder(), args, argc, ctx_ref, ctx,
-                                 callback_ref);
+                                 callback_ref, table_ref);
   if (iso->HasPendingException()) {
     return Intercepted::kYes;
   }
@@ -2887,14 +2937,15 @@ Intercepted indexedDescriptor(uint32_t index,
 // The enumerator answers an array: of names for a named handler, of indices
 // (as numbers or strings) for an indexed one.
 void enumerator(const PropertyCallbackInfo<Array>& info) {
-  int ctx_ref, callback_ref;
+  int ctx_ref, callback_ref, table_ref;
   m_ctx* ctx;
-  if (!interceptorContext(info, kOpEnumerator, &ctx_ref, &ctx, &callback_ref)) {
+  if (!interceptorContext(info, kOpEnumerator, &ctx_ref, &ctx, &callback_ref,
+                          &table_ref)) {
     return;
   }
   Isolate* iso = info.GetIsolate();
   ValuePtr val = callInterceptor(iso, info.Holder(), nullptr, 0, ctx_ref, ctx,
-                                 callback_ref);
+                                 callback_ref, table_ref);
   if (val == nullptr) {
     return;
   }
@@ -3377,6 +3428,13 @@ static std::unordered_map<int, Global<Value>>& keptGlobals() {
   return kept;
 }
 
+// keptGlobalIsolates is the isolate each kept global belongs to, so a
+// creator cutting its blob releases its own and no other isolate's.
+static std::unordered_map<int, Isolate*>& keptGlobalIsolates() {
+  static std::unordered_map<int, Isolate*> isolates;
+  return isolates;
+}
+
 int ContextKeepGlobal(ContextPtr ctx, int ref) {
   if (ctx == nullptr || ref == 0) {
     return 0;
@@ -3395,6 +3453,7 @@ int ContextKeepGlobal(ContextPtr ctx, int ref) {
   }
   local_ctx->DetachGlobal();
   keptGlobals()[ref].Reset(iso, proxy);
+  keptGlobalIsolates()[ref] = iso;
   return 1;
 }
 
@@ -3422,6 +3481,7 @@ ContextPtr NewContextAdoptingGlobal(IsolatePtr iso,
     }
     it->second.Reset();
     kept.erase(it);
+    keptGlobalIsolates().erase(adopt_from);
   }
 
   Local<Context> local_ctx =
@@ -5569,6 +5629,7 @@ static intptr_t* snapshotExternalReferences() {
       // Functions made in a context, which a snapshotted context can hold.
       reinterpret_cast<intptr_t>(MintPrivateSymbol),
       reinterpret_cast<intptr_t>(importMetaResolve),
+      reinterpret_cast<intptr_t>(CallAsFunctionTemplateCallback),
       0};
   return refs;
 }
@@ -5621,6 +5682,15 @@ IsolatePtr NewSnapshotCreatorIsolate() {
   params.external_references = snapshotExternalReferences();
   SnapshotCreator* creator = new SnapshotCreator(params);
   Isolate* iso = creator->GetIsolate();
+  // V8's creator enters its isolate on the thread that made it and stays
+  // entered until it is deleted. A goroutine moves between threads from one
+  // cgo call to the next, and that thread's record of its current isolate
+  // was left naming the creator, freed with it: the next Isolate::Scope on
+  // the thread, for any isolate, restored the freed one on its way out
+  // (Isolate::Exit crashed). Every call enters it through its own scope, as
+  // any isolate's are; SnapshotCreatorCreateBlob enters it again for the
+  // creator's own exit when it is deleted.
+  iso->Exit();
   snapshotCreators()[iso] = creator;
   finishIsolateInit(iso);
   return iso;
@@ -5671,7 +5741,14 @@ char* SnapshotCreatorCreateBlob(IsolatePtr iso, int* size) {
       iso->SetData(0, nullptr);
       ContextFree(internal);
       auto& kept = keptGlobals();
+      auto& owners = keptGlobalIsolates();
       for (auto k = kept.begin(); k != kept.end();) {
+        auto owner = owners.find(k->first);
+        if (owner == owners.end() || owner->second != iso) {
+          ++k;
+          continue;
+        }
+        owners.erase(owner);
         k->second.Reset();
         k = kept.erase(k);
       }
@@ -5681,6 +5758,9 @@ char* SnapshotCreatorCreateBlob(IsolatePtr iso, int* size) {
     }
     blob = creator->CreateBlob(SnapshotCreator::FunctionCodeHandling::kKeep);
   }
+  // The entry the creator's destructor exits (see NewSnapshotCreatorIsolate),
+  // on this thread.
+  iso->Enter();
   delete creator;
   if (blob.data == nullptr) {
     return nullptr;
@@ -5704,6 +5784,38 @@ IsolatePtr NewIsolateFromSnapshot(const char* data, int size) {
   params.array_buffer_allocator = default_allocator;
   params.snapshot_blob = blob;
   params.external_references = snapshotExternalReferences();
+  Isolate* iso = Isolate::New(params);
+  finishIsolateInit(iso);
+  return iso;
+}
+
+// NewIsolateFromSnapshotWithOptions makes an isolate over a blob the caller
+// keeps alive, and unchanged, for the isolate's life (several isolates may
+// share one), under the given resource constraints.
+IsolatePtr NewIsolateFromSnapshotWithOptions(const char* data,
+                                             int size,
+                                             IsolateOptions opts) {
+  StartupData* blob = new StartupData;
+  blob->data = data;
+  blob->raw_size = size;
+  Isolate::CreateParams params;
+  params.array_buffer_allocator = default_allocator;
+  params.snapshot_blob = blob;
+  params.external_references = snapshotExternalReferences();
+  if (opts.max_old_space_bytes > 0) {
+    params.constraints.set_max_old_generation_size_in_bytes(
+        opts.max_old_space_bytes);
+  }
+  if (opts.initial_old_space_bytes > 0) {
+    params.constraints.set_initial_old_generation_size_in_bytes(
+        opts.initial_old_space_bytes);
+  }
+  if (opts.max_young_space_bytes > 0) {
+    params.constraints.set_max_young_generation_size_in_bytes(
+        opts.max_young_space_bytes);
+  }
+  // The StartupData itself is kept: V8 holds the pointer for the isolate's
+  // life and reads contexts through it (Context::FromSnapshot).
   Isolate* iso = Isolate::New(params);
   finishIsolateInit(iso);
   return iso;
@@ -5754,6 +5866,7 @@ ContextPtr NewContextFromSnapshot(IsolatePtr iso,
     }
     it->second.Reset();
     kept.erase(it);
+    keptGlobalIsolates().erase(adopt_from);
   }
   Local<Context> local_ctx;
   if (!Context::FromSnapshot(

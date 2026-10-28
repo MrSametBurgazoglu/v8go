@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"math/big"
 	"runtime"
+	"strconv"
 	"unsafe"
 )
 
@@ -29,6 +30,10 @@ type template struct {
 	// built: it is neither mutated nor released through this handle.
 	function bool
 	replayed bool
+	// logID names the template in a recording's or a replay's change log:
+	// "T<n>" for the n-th template the log made, with ".P"/".I" for a
+	// function template's prototype and instance templates.
+	logID string
 }
 
 // Release frees the template now, on a thread that owns the isolate: the
@@ -72,16 +77,22 @@ func (t *template) Release() {
 // If the value passed is a Go supported primitive (string, int32, uint32, int64, uint64, float64, big.Int)
 // then a value will be created and set as the value property.
 func (t *template) Set(name string, val interface{}, attributes ...PropertyAttribute) error {
-	if t.replayed {
-		return nil
-	}
-	cname := C.CString(name)
-	defer C.free(unsafe.Pointer(cname))
-
 	var attrs PropertyAttribute
 	for _, a := range attributes {
 		attrs |= a
 	}
+	if t.iso != nil && t.iso.log != nil {
+		if ft, ok := val.(*FunctionTemplate); ok && ft != nil && ft.template != nil {
+			t.nameCallback(ft.cbref, name)
+		}
+	}
+	if t.iso != nil && (t.iso.log != nil || t.replayed) {
+		if !t.mutate("Set", func() []string { return []string{name, strconv.Itoa(int(attrs)), valueDetail(val)} }) {
+			return nil
+		}
+	}
+	cname := C.CString(name)
+	defer C.free(unsafe.Pointer(cname))
 
 	switch v := val.(type) {
 	case string, int32, uint32, int64, uint64, float64, bool, *big.Int:
@@ -113,12 +124,12 @@ func (t *template) Set(name string, val interface{}, attributes ...PropertyAttri
 // Object.SetPrivate and Context.PrivateSymbol name -- to each instance the
 // template creates. Script sees no key for it. val must be a primitive.
 func (t *template) SetPrivate(name string, val interface{}, attributes ...PropertyAttribute) error {
-	if t.replayed {
-		return nil
-	}
 	var attrs PropertyAttribute
 	for _, a := range attributes {
 		attrs |= a
+	}
+	if !t.mutate("SetPrivate", func() []string { return []string{name, strconv.Itoa(int(attrs)), valueDetail(val)} }) {
+		return nil
 	}
 	var ptr C.ValuePtr
 	switch v := val.(type) {
@@ -177,7 +188,15 @@ func (t *template) SetAccessorProperty(name string, getter, setter *FunctionTemp
 		setterRef = C.int(setter.cbref)
 		t.cbrefs = append(t.cbrefs, setter.cbref)
 	}
-	if t.replayed {
+	if getter != nil {
+		t.nameCallback(getter.cbref, "get "+name)
+	}
+	if setter != nil {
+		t.nameCallback(setter.cbref, "set "+name)
+	}
+	if !t.mutate("SetAccessorProperty", func() []string {
+		return []string{name, valueDetail(getter), valueDetail(setter), strconv.Itoa(int(attributes))}
+	}) {
 		return
 	}
 	C.TemplateSetAccessorProperty(t.ptr, cname, getterRef, setterRef, C.int(attributes))
@@ -193,7 +212,7 @@ func (t *template) SetAccessorProperty(name string, getter, setter *FunctionTemp
 // "[object Object]" to Object.prototype.toString, which is how a great deal of
 // library code decides what it has been handed.
 func (t *template) SetSymbolValue(symbol string, value *Value, attributes PropertyAttribute) {
-	if t.replayed {
+	if !t.mutate("SetSymbolValue", func() []string { return []string{symbol, valueDetail(value), strconv.Itoa(int(attributes))} }) {
 		return
 	}
 	csymbol := C.CString(symbol)

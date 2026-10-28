@@ -9,6 +9,7 @@ package v8go
 import "C"
 import (
 	"runtime"
+	"strconv"
 	"unsafe"
 )
 
@@ -105,7 +106,7 @@ func (tmpl *FunctionTemplate) GetFunction(ctx *Context) *Function {
 // string, boolean, ...), not a runtime JS object; for method-style callbacks
 // use PrototypeMethod.
 func (tmpl *FunctionTemplate) PrototypeSet(name string, val *Value) {
-	if tmpl.replayed {
+	if !tmpl.mutate("PrototypeSet", func() []string { return []string{name, valueDetail(val)} }) {
 		return
 	}
 	cname := C.CString(name)
@@ -125,6 +126,7 @@ func (tmpl *FunctionTemplate) PrototypeMethod(name string, cb FunctionCallback) 
 		panic("nil FunctionCallback argument not supported")
 	}
 	cbref := tmpl.iso.registerFunction(cb)
+	tmpl.nameCallback(cbref, name)
 
 	cname := C.CString(name)
 	defer C.free(unsafe.Pointer(cname))
@@ -149,6 +151,16 @@ func (tmpl *FunctionTemplate) PrototypeMethod(name string, cb FunctionCallback) 
 //
 //export goFunctionCallback
 func goFunctionCallback(ctxref int, cbref int, thisAndArgs *C.ValuePtr, argsCount int, thisField0 C.int64_t) C.ValuePtr {
+	return goFunctionCallbackIn(ctxref, ctxref, cbref, thisAndArgs, argsCount, thisField0)
+}
+
+// goFunctionCallbackIn is goFunctionCallback with the context whose callback
+// table a table reference is looked up in named apart from the one the call
+// runs in: an interceptor runs in the realm that reached it, and its callback
+// is the realm's that made the object (snapshot.go).
+//
+//export goFunctionCallbackIn
+func goFunctionCallbackIn(ctxref int, tableref int, cbref int, thisAndArgs *C.ValuePtr, argsCount int, thisField0 C.int64_t) C.ValuePtr {
 	ctx := getContext(ctxref)
 	if ctx == nil {
 		// The context has been closed since the function was made. The C++
@@ -173,7 +185,13 @@ func goFunctionCallback(ctxref int, cbref int, thisAndArgs *C.ValuePtr, argsCoun
 		info.args[i] = val
 	}
 
-	callbackFunc := lookupFunctionCallback(ctx, cbref)
+	tableCtx := ctx
+	if cbref < 0 && tableref != ctxref {
+		if c := getContext(tableref); c != nil {
+			tableCtx = c
+		}
+	}
+	callbackFunc := lookupFunctionCallback(tableCtx, cbref)
 	if callbackFunc == nil {
 		// The template was released after this function was made — a
 		// function kept past its context's life. Undefined, not a crash.
@@ -189,7 +207,7 @@ func goFunctionCallback(ctxref int, cbref int, thisAndArgs *C.ValuePtr, argsCoun
 // generated interface's prototype chain matches the specification's hierarchy:
 // HTMLDivElement -> HTMLElement -> Element -> Node -> EventTarget.
 func (tmpl *FunctionTemplate) Inherit(parent *FunctionTemplate) {
-	if tmpl.replayed {
+	if !tmpl.mutate("Inherit", func() []string { return []string{valueDetail(parent)} }) {
 		return
 	}
 	C.FunctionTemplateInherit(tmpl.ptr, parent.ptr)
@@ -200,17 +218,17 @@ func (tmpl *FunctionTemplate) Inherit(parent *FunctionTemplate) {
 // InstanceTemplate shapes each instance the template constructs: its internal
 // fields, and the own properties WebIDL calls [LegacyUnforgeable].
 func (tmpl *FunctionTemplate) InstanceTemplate() *ObjectTemplate {
-	return tmpl.childTemplate(C.FunctionTemplateInstanceTemplate(tmpl.ptr))
+	return tmpl.childTemplate(C.FunctionTemplateInstanceTemplate(tmpl.ptr), ".I")
 }
 
 // PrototypeTemplate is what every instance inherits: the interface's methods
 // and its accessor pairs.
 func (tmpl *FunctionTemplate) PrototypeTemplate() *ObjectTemplate {
-	return tmpl.childTemplate(C.FunctionTemplatePrototypeTemplate(tmpl.ptr))
+	return tmpl.childTemplate(C.FunctionTemplatePrototypeTemplate(tmpl.ptr), ".P")
 }
 
-func (tmpl *FunctionTemplate) childTemplate(ptr C.TemplatePtr) *ObjectTemplate {
-	child := &ObjectTemplate{&template{ptr: ptr, iso: tmpl.iso, replayed: tmpl.replayed}}
+func (tmpl *FunctionTemplate) childTemplate(ptr C.TemplatePtr, suffix string) *ObjectTemplate {
+	child := &ObjectTemplate{&template{ptr: ptr, iso: tmpl.iso, replayed: tmpl.replayed, logID: tmpl.logID + suffix}}
 	runtime.KeepAlive(tmpl)
 	if !tmpl.replayed {
 		if l := tmpl.iso.log; l != nil && !l.replay {
@@ -226,7 +244,7 @@ func (tmpl *FunctionTemplate) childTemplate(ptr C.TemplatePtr) *ObjectTemplate {
 
 // SetClassName sets what instances report through constructor.name.
 func (tmpl *FunctionTemplate) SetClassName(name string) {
-	if tmpl.replayed {
+	if !tmpl.mutate("SetClassName", func() []string { return []string{name} }) {
 		return
 	}
 	cname := C.CString(name)
@@ -238,7 +256,7 @@ func (tmpl *FunctionTemplate) SetClassName(name string) {
 // SetLength sets the constructor's `length`, which WebIDL derives from the
 // number of required arguments.
 func (tmpl *FunctionTemplate) SetLength(length int) {
-	if tmpl.replayed {
+	if !tmpl.mutate("SetLength", func() []string { return []string{strconv.Itoa(length)} }) {
 		return
 	}
 	C.FunctionTemplateSetLength(tmpl.ptr, C.int(length))
@@ -248,7 +266,7 @@ func (tmpl *FunctionTemplate) SetLength(length int) {
 // ReadOnlyPrototype makes the constructor's `prototype` non-writable, as an
 // interface object's is.
 func (tmpl *FunctionTemplate) ReadOnlyPrototype() {
-	if tmpl.replayed {
+	if !tmpl.mutate("ReadOnlyPrototype", nil) {
 		return
 	}
 	C.FunctionTemplateReadOnlyPrototype(tmpl.ptr)

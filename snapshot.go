@@ -10,9 +10,12 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -56,6 +59,15 @@ const noCallback = -1 << 31
 type CallbackTable struct {
 	mu      sync.RWMutex
 	entries []interface{} // FunctionCallback or FastCallback; index k-1
+	// counting is set while calls are counted (CountCalls).
+	counting *tableCounts
+	// guard, when set, is asked before entry k is called, and a false answer
+	// leaves the call unanswered (undefined) instead (SetGuard).
+	guard func(k int) bool
+	// base is the index of the entry before this table's first: a replay of
+	// a stretch of a recording (BeginReplayFrom) fills the table from the
+	// index the recording gave that stretch's first callback.
+	base int
 }
 
 // NewCallbackTable makes an empty table.
@@ -65,16 +77,27 @@ func (t *CallbackTable) add(cb interface{}) int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.entries = append(t.entries, cb)
-	return len(t.entries)
+	return len(t.entries) + t.base
 }
 
 func (t *CallbackTable) at(k int) interface{} {
 	t.mu.RLock()
-	defer t.mu.RUnlock()
+	k -= t.base
 	if k < 1 || k > len(t.entries) {
+		t.mu.RUnlock()
 		return nil
 	}
-	return t.entries[k-1]
+	cb := t.entries[k-1]
+	counting := t.counting != nil
+	guard := t.guard
+	t.mu.RUnlock()
+	if counting {
+		t.count(k + t.base)
+	}
+	if guard != nil && !guard(k+t.base) {
+		return nil
+	}
+	return cb
 }
 
 // Len is the number of callbacks in the table.
@@ -113,18 +136,34 @@ func lookupFastCallback(ctx *Context, ref int) FastCallback {
 	return ctx.iso.getFastCallback(ref)
 }
 
-// templateEvent is one step of a recording: a template made, or a callback
-// registered, and where in the embedder it happened.
+// templateEvent is one step of a recording: a template made, a callback
+// registered, or a template changed, and where in the embedder it happened.
 type templateEvent struct {
 	site       string
 	isTemplate bool
 	template   *template // the recorded one; nil for a callback, or on a replay
+	// mutation marks a change to a template; detail says which change, to
+	// which template, with which value.
+	mutation bool
+	detail   string
+	// key is the event's whole identity — its kind, the stack its site was
+	// taken from up to a site root (SetSnapshotSiteRoots) and its detail —
+	// as a hash. Zero for an event that came from a list of site strings
+	// (BeginReplay), which is compared by its site alone.
+	key uint64
 }
 
 type templateLog struct {
 	table  *CallbackTable
 	replay bool
 	events []templateEvent
+	// templates counts the templates a recording has made, for
+	// RecordingPosition and the templates' log ids; first is the snapshot
+	// template a replay starts from (BeginReplayFrom).
+	templates int
+	first     int
+	// names is what each table entry was installed as (Recording.CallbackName).
+	names map[int]string
 	// For a replay: the snapshot's templates in recording order, and where
 	// the next event is.
 	snapshot []*template
@@ -145,6 +184,8 @@ func (i *Isolate) BeginRecording(table *CallbackTable) {
 // Recording is what a recording logged, in order.
 type Recording struct {
 	Sites     []string
+	events    []templateEvent
+	names     map[int]string
 	templates []*template
 	// kinds[i] says whether templates[i] is a FunctionTemplate.
 	kinds   []bool
@@ -163,16 +204,75 @@ func (i *Isolate) EndRecording() *Recording {
 		return rec
 	}
 	rec.derived = log.derived
+	rec.names = log.names
 	for _, e := range log.events {
 		kind := "C"
-		if e.isTemplate {
+		switch {
+		case e.isTemplate:
 			kind = "T"
 			rec.templates = append(rec.templates, e.template)
 			rec.kinds = append(rec.kinds, e.template.function)
+		case e.mutation:
+			kind = "M"
 		}
-		rec.Sites = append(rec.Sites, kind+" "+e.site)
+		site := e.site
+		if e.mutation {
+			site += " " + e.detail
+		}
+		rec.Sites = append(rec.Sites, kind+" "+site)
+		ev := e
+		ev.template = nil
+		rec.events = append(rec.events, ev)
 	}
 	return rec
+}
+
+// CallbackName is what table entry k (1-based, as a table reference is k
+// negated) was installed as while recording: the property a function
+// template was set under, "get x" or "set x" for an accessor's halves,
+// "interceptor" or "call" for the handlers. "" when nothing named it.
+func (r *Recording) CallbackName(k int) string { return r.names[k] }
+
+// RecordingPosition is how many events and templates the recording in
+// progress has logged: a mark to replay a stretch of it from
+// (BeginReplayFrom). Zeros when nothing is being recorded.
+func (i *Isolate) RecordingPosition() (events, templates int) {
+	if l := i.log; l != nil && !l.replay {
+		return len(l.events), l.templates
+	}
+	return 0, 0
+}
+
+// BeginReplayFrom is BeginReplay for a stretch of a recording: events
+// [from, to) of rec, whose first template is snapshot template first. One
+// creator can record several surfaces into one blob, each with its own
+// contexts (CreateBlobContexts), and an isolate made from it replays the one
+// a context needs. Unlike BeginReplay it checks each event by its whole
+// identity — the stack up to a site root, and for a change to a template the
+// change itself — so a replay that would build anything the recording did
+// not fails.
+func (i *Isolate) BeginReplayFrom(table *CallbackTable, rec *Recording, from, to, first int) error {
+	if i.snapshotTemplates == nil {
+		return errors.New("v8go: this isolate was not made from a snapshot")
+	}
+	if rec == nil || from < 0 || to > len(rec.events) || from > to || first < 0 || first > len(i.snapshotTemplates) {
+		return errors.New("v8go: the replay range is not in the recording")
+	}
+	if table == nil || table.Len() != 0 {
+		return errors.New("v8go: a replay fills an empty table")
+	}
+	base := 0
+	for _, e := range rec.events[:from] {
+		if !e.isTemplate && !e.mutation {
+			base++
+		}
+	}
+	table.mu.Lock()
+	table.base = base
+	table.mu.Unlock()
+	i.log = &templateLog{table: table, replay: true, snapshot: i.snapshotTemplates,
+		events: rec.events[from:to:to], nextTmpl: first, first: first}
+	return nil
 }
 
 // BeginReplay makes this isolate answer template construction from its
@@ -184,7 +284,7 @@ func (i *Isolate) BeginReplay(table *CallbackTable, sites []string) error {
 	i.log = &templateLog{table: table, replay: true, snapshot: i.snapshotTemplates}
 	for _, s := range sites {
 		kind, site, _ := strings.Cut(s, " ")
-		i.log.events = append(i.log.events, templateEvent{site: site, isTemplate: kind == "T"})
+		i.log.events = append(i.log.events, templateEvent{site: site, isTemplate: kind == "T", mutation: kind == "M"})
 	}
 	return nil
 }
@@ -222,32 +322,254 @@ func callerSite() string {
 	}
 }
 
-// step checks the next replayed event against the recording.
-func (l *templateLog) step(site string, isTemplate bool) {
+// Site roots. A site that is only its innermost frame cannot tell two
+// templates apart that one helper makes for several callers — an embedder
+// whose every callback goes through one wrapper records the wrapper's line
+// for all of them — and a replay that registered a callback for the wrong
+// caller would pass. With a root, a site is every frame from the innermost
+// one outside this package out to the root, which both a recording and its
+// replay call the construction through.
+var siteRoots struct {
+	sync.RWMutex
+	names map[string]bool
+}
+
+// SetSnapshotSiteRoots names the functions a recorded site's stack is taken
+// out to (see BeginReplayFrom). Without one on the stack, a site is its
+// innermost frame, as it always was.
+func SetSnapshotSiteRoots(fns ...interface{}) {
+	names := map[string]bool{}
+	for _, fn := range fns {
+		v := reflect.ValueOf(fn)
+		if v.Kind() != reflect.Func {
+			continue
+		}
+		if f := runtime.FuncForPC(v.Pointer()); f != nil {
+			names[f.Name()] = true
+		}
+	}
+	siteRoots.Lock()
+	siteRoots.names = names
+	siteRoots.Unlock()
+}
+
+// pcFrame is what one program counter stands for: its logical frames,
+// innermost first (more than one where calls were inlined).
+type pcFrame struct {
+	frames []runtime.Frame
+}
+
+var pcFrames sync.Map // uintptr -> *pcFrame
+
+func framesAt(pc uintptr) *pcFrame {
+	if v, ok := pcFrames.Load(pc); ok {
+		return v.(*pcFrame)
+	}
+	out := &pcFrame{}
+	it := runtime.CallersFrames([]uintptr{pc})
+	for {
+		f, more := it.Next()
+		out.frames = append(out.frames, f)
+		if !more {
+			break
+		}
+	}
+	v, _ := pcFrames.LoadOrStore(pc, out)
+	return v.(*pcFrame)
+}
+
+const fnvOffset, fnvPrime = 14695981039346656037, 1099511628211
+
+func fnvString(h uint64, s string) uint64 {
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= fnvPrime
+	}
+	return h
+}
+
+func fnvInt(h uint64, n int) uint64 {
+	for i := 0; i < 8; i++ {
+		h ^= uint64(byte(n >> (8 * i)))
+		h *= fnvPrime
+	}
+	return h
+}
+
+// siteKey is the event's identity hash, and its site as a string when
+// wantSite (a recording keeps it; a replay formats it only to report a
+// divergence).
+func siteKey(kind byte, detail string, wantSite bool) (uint64, string) {
+	var pcs [32]uintptr
+	n := runtime.Callers(3, pcs[:])
+	h := uint64(fnvOffset)
+	h ^= uint64(kind)
+	h *= fnvPrime
+	siteRoots.RLock()
+	roots := siteRoots.names
+	siteRoots.RUnlock()
+	site := ""
+	var deep strings.Builder
+	frames := 0
+walk:
+	for _, pc := range pcs[:n] {
+		for _, f := range framesAt(pc).frames {
+			if frames == 0 && strings.HasPrefix(f.Function, "github.com/MrSametBurgazoglu/v8go.") {
+				continue
+			}
+			frames++
+			h = fnvString(h, f.File)
+			h = fnvInt(h, f.Line)
+			if frames == 1 {
+				site = fmt.Sprintf("%s:%d", f.File, f.Line)
+			} else if wantSite {
+				fmt.Fprintf(&deep, " < %s:%d", f.File, f.Line)
+			}
+			if len(roots) == 0 || roots[f.Function] {
+				break walk
+			}
+			if frames == 32 {
+				break walk
+			}
+		}
+	}
+	if frames > 1 && !rootReached(pcs[:n], roots) {
+		// No root on the stack: the innermost frame alone, as without roots.
+		h = uint64(fnvOffset)
+		h ^= uint64(kind)
+		h *= fnvPrime
+		h = fnvString(h, site)
+		deep.Reset()
+	}
+	h = fnvString(h, detail)
+	if wantSite && deep.Len() > 0 {
+		site += deep.String()
+	}
+	if site == "" {
+		site = "?"
+	}
+	return h, site
+}
+
+func rootReached(pcs []uintptr, roots map[string]bool) bool {
+	if len(roots) == 0 {
+		return false
+	}
+	for _, pc := range pcs {
+		for _, f := range framesAt(pc).frames {
+			if roots[f.Function] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// event logs one event while recording, or checks it while replaying.
+func (l *templateLog) event(kind byte, detail string, tmpl *template) {
+	if kind == 'M' {
+		l.mutationEvent(detail)
+		return
+	}
+	if !l.replay {
+		key, site := siteKey(kind, detail, true)
+		l.events = append(l.events, templateEvent{site: site, isTemplate: kind == 'T', mutation: kind == 'M',
+			detail: detail, key: key, template: tmpl})
+		return
+	}
 	if l.err != nil {
 		return
 	}
 	if l.next >= len(l.events) {
+		_, site := siteKey(kind, detail, true)
 		l.err = fmt.Errorf("v8go: replay went past the recording at %s", site)
 		return
 	}
-	if want := l.events[l.next]; want.site != site || want.isTemplate != isTemplate {
-		l.err = fmt.Errorf("v8go: replay event %d at %s (template %v), recorded at %s (template %v)",
-			l.next, site, isTemplate, want.site, want.isTemplate)
-	}
+	want := l.events[l.next]
 	l.next++
+	if want.key != 0 {
+		if key, _ := siteKey(kind, detail, false); key == want.key {
+			return
+		}
+		_, site := siteKey(kind, detail, true)
+		l.err = fmt.Errorf("v8go: replay event %d at %s (%c %s), recorded at %s (%s)",
+			l.next-1, site, kind, detail, want.site, want.kindString()+" "+want.detail)
+		return
+	}
+	// A recording given as site strings (BeginReplay): its innermost frame.
+	site := callerSiteAt(4)
+	if kind == 'M' {
+		site += " " + detail
+	}
+	if want.site != site || want.isTemplate != (kind == 'T') || want.mutation != (kind == 'M') {
+		l.err = fmt.Errorf("v8go: replay event %d at %s (template %v), recorded at %s (template %v)",
+			l.next-1, site, kind == 'T', want.site, want.isTemplate)
+	}
+}
+
+// mutationEvent is event for a change to a template, which is named by what
+// it changes -- the template, by its place in the log, the operation, the
+// name and the value -- rather than by where it was asked for: the change
+// is the same whichever line made it, and this is the commonest event by far.
+func (l *templateLog) mutationEvent(detail string) {
+	key := fnvString(fnvString(uint64(fnvOffset), "M"), detail)
+	if !l.replay {
+		l.events = append(l.events, templateEvent{site: callerSiteAt(4), mutation: true, detail: detail, key: key})
+		return
+	}
+	if l.err != nil {
+		return
+	}
+	if l.next >= len(l.events) {
+		l.err = fmt.Errorf("v8go: replay went past the recording at %s (%s)", callerSiteAt(4), detail)
+		return
+	}
+	want := l.events[l.next]
+	l.next++
+	if want.key != 0 {
+		if key != want.key {
+			l.err = fmt.Errorf("v8go: replay event %d at %s (M %s), recorded at %s (%s)",
+				l.next-1, callerSiteAt(4), detail, want.site, want.kindString()+" "+want.detail)
+		}
+		return
+	}
+	site := callerSiteAt(4) + " " + detail
+	if want.site != site || !want.mutation {
+		l.err = fmt.Errorf("v8go: replay event %d at %s, recorded at %s", l.next-1, site, want.site)
+	}
+}
+
+func (e templateEvent) kindString() string {
+	switch {
+	case e.isTemplate:
+		return "T"
+	case e.mutation:
+		return "M"
+	}
+	return "C"
+}
+
+// callerSiteAt is callerSite from skip frames up.
+func callerSiteAt(skip int) string {
+	var pcs [24]uintptr
+	n := runtime.Callers(skip, pcs[:])
+	frames := runtime.CallersFrames(pcs[:n])
+	for {
+		f, more := frames.Next()
+		if !strings.HasPrefix(f.Function, "github.com/MrSametBurgazoglu/v8go.") {
+			return fmt.Sprintf("%s:%d", f.File, f.Line)
+		}
+		if !more {
+			return "?"
+		}
+	}
 }
 
 // registerFunction registers a FunctionCallback: into the log's table while
 // recording or replaying, into the isolate otherwise.
 func (i *Isolate) registerFunction(cb FunctionCallback) int {
 	if l := i.log; l != nil {
-		site := callerSite()
-		if l.replay {
-			l.step(site, false)
-		} else {
-			l.events = append(l.events, templateEvent{site: site})
-		}
+		l.event('C', "", nil)
 		return -l.table.add(cb)
 	}
 	return i.registerCallback(cb)
@@ -255,15 +577,92 @@ func (i *Isolate) registerFunction(cb FunctionCallback) int {
 
 func (i *Isolate) registerFast(cb FastCallback) int {
 	if l := i.log; l != nil {
-		site := callerSite()
-		if l.replay {
-			l.step(site, false)
-		} else {
-			l.events = append(l.events, templateEvent{site: site})
-		}
+		l.event('C', "", nil)
 		return -l.table.add(cb)
 	}
 	return i.registerFastCallback(cb)
+}
+
+// replayedWrites counts changes asked of a snapshot's template outside a
+// replay, which nothing applies: the template is shared and already built.
+var replayedWrites atomic.Int64
+
+// ReplayedTemplateWrites is how many changes were asked of a snapshot's
+// templates outside a replay and dropped. An embedder that changes a
+// template after building it — lazily, per document — reads a nonzero
+// count here as a template its contexts from the snapshot do not have.
+func ReplayedTemplateWrites() int64 { return replayedWrites.Load() }
+
+// mutate logs or checks a change to t while a recording or replay is in
+// progress, and says whether the change is to be applied: not to a
+// snapshot's template, which is already built and shared.
+func (t *template) mutate(op string, parts func() []string) bool {
+	if t == nil || t.iso == nil {
+		return t != nil && !t.replayed
+	}
+	l := t.iso.log
+	if l == nil {
+		if t.replayed {
+			replayedWrites.Add(1)
+			return false
+		}
+		return true
+	}
+	detail := op + "(" + t.logID
+	if parts != nil {
+		for _, p := range parts() {
+			detail += "|" + p
+		}
+	}
+	detail += ")"
+	l.event('M', detail, nil)
+	return !t.replayed
+}
+
+// nameCallback records what table entry ref was installed as.
+func (t *template) nameCallback(ref int, name string) {
+	if t == nil || t.iso == nil || ref >= 0 || ref == noCallback {
+		return
+	}
+	l := t.iso.log
+	if l == nil || l.replay {
+		return
+	}
+	if l.names == nil {
+		l.names = map[int]string{}
+	}
+	if _, ok := l.names[-ref]; !ok {
+		l.names[-ref] = name
+	}
+}
+
+// valueDetail is how a template change names the value it sets.
+func valueDetail(v interface{}) string {
+	switch x := v.(type) {
+	case nil:
+		return "nil"
+	case *ObjectTemplate:
+		if x == nil || x.template == nil {
+			return "nil"
+		}
+		return x.logID
+	case *FunctionTemplate:
+		if x == nil || x.template == nil {
+			return "nil"
+		}
+		return x.logID
+	case *Value:
+		if x == nil || x.ptr == nil {
+			return "nil"
+		}
+		kind := "v"
+		if x.IsString() {
+			kind = "s"
+		}
+		return kind + ":" + x.String()
+	default:
+		return fmt.Sprintf("%T:%v", v, v)
+	}
 }
 
 // newTemplate makes a template, or while replaying hands out the snapshot's
@@ -275,18 +674,18 @@ func (i *Isolate) newTemplate(create func() C.TemplatePtr, cbref int, function b
 		runtime.SetFinalizer(t, (*template).finalizer)
 		return t
 	}
-	site := callerSite()
 	if !l.replay {
-		t := &template{ptr: create(), iso: i, cbref: cbref, function: function}
+		t := &template{ptr: create(), iso: i, cbref: cbref, function: function, logID: "T" + strconv.Itoa(l.templates)}
+		l.templates++
 		// Kept by the log, not finalised: a recording's templates must all
 		// be released before the blob is cut (CreateBlob).
-		l.events = append(l.events, templateEvent{site: site, isTemplate: true, template: t})
+		l.event('T', "", t)
 		return t
 	}
-	l.step(site, true)
+	l.event('T', "", nil)
 	if l.err != nil || l.nextTmpl >= len(l.snapshot) {
 		if l.err == nil {
-			l.err = fmt.Errorf("v8go: replay asked for template %d of %d at %s", l.nextTmpl+1, len(l.snapshot), site)
+			l.err = fmt.Errorf("v8go: replay asked for template %d of %d at %s", l.nextTmpl+1, len(l.snapshot), callerSite())
 		}
 		// The replay is already failed; answer a real template so the
 		// caller's construction does not crash on its way to finding out.
@@ -295,8 +694,9 @@ func (i *Isolate) newTemplate(create func() C.TemplatePtr, cbref int, function b
 		return t
 	}
 	shared := l.snapshot[l.nextTmpl]
+	id := "T" + strconv.Itoa(l.nextTmpl)
 	l.nextTmpl++
-	return &template{ptr: shared.ptr, iso: i, cbref: cbref, function: function, replayed: true}
+	return &template{ptr: shared.ptr, iso: i, cbref: cbref, function: function, replayed: true, logID: id}
 }
 
 // SnapshotCreator builds a startup snapshot from a context made on its

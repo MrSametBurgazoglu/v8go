@@ -10,6 +10,7 @@ import "C"
 import (
 	"errors"
 	"runtime"
+	"strconv"
 )
 
 // PropertyAttribute are the attribute flags for a property on an Object.
@@ -68,7 +69,7 @@ func (o *ObjectTemplate) NewInstance(ctx *Context) (*Object, error) {
 // SetInternalFieldCount sets the number of internal fields that instances of this
 // template will have.
 func (o *ObjectTemplate) SetInternalFieldCount(fieldCount uint32) {
-	if o.replayed {
+	if !o.mutate("SetInternalFieldCount", func() []string { return []string{strconv.Itoa(int(fieldCount))} }) {
 		return
 	}
 	C.ObjectTemplateSetInternalFieldCount(o.ptr, C.int(fieldCount))
@@ -95,7 +96,7 @@ func (o *ObjectTemplate) InternalFieldCount() uint32 {
 // SetCallAsFunctionHandler, which the one object that needs this wants anyway
 // (`document.all(name)` is the legacy spelling of namedItem).
 func (o *ObjectTemplate) MarkAsUndetectable() {
-	if o.replayed {
+	if !o.mutate("MarkAsUndetectable", nil) {
 		return
 	}
 	C.ObjectTemplateMarkAsUndetectable(o.ptr)
@@ -120,7 +121,7 @@ func (o *ObjectTemplate) MarkAsUndetectable() {
 // through the accessing context's hook: an object that is cross-origin to
 // whoever holds it, as HTML's cross-origin Location and Window are.
 func (o *ObjectTemplate) SetCrossOriginHandler() {
-	if o.replayed {
+	if !o.mutate("SetCrossOriginHandler", nil) {
 		return
 	}
 	C.ObjectTemplateSetCrossOriginHandler(o.ptr)
@@ -132,7 +133,7 @@ func (o *ObjectTemplate) SetCrossOriginHandler() {
 // (Isolate.SetCodeGenerationCheck) with isCodeLike true, instead of returning
 // it unevaluated. Trusted Types' TrustedScript is the object it exists for.
 func (o *ObjectTemplate) SetCodeLike() {
-	if o.replayed {
+	if !o.mutate("SetCodeLike", nil) {
 		return
 	}
 	C.ObjectTemplateSetCodeLike(o.ptr)
@@ -147,7 +148,8 @@ func (o *ObjectTemplate) SetCallAsFunctionHandler(callback FunctionCallback) {
 	}
 	cbref := o.iso.registerFunction(callback)
 	o.cbrefs = append(o.cbrefs, cbref)
-	if o.replayed {
+	o.nameCallback(cbref, "call")
+	if !o.mutate("SetCallAsFunctionHandler", nil) {
 		return
 	}
 	C.ObjectTemplateSetCallAsFunctionHandler(o.ptr, C.int(cbref))
@@ -253,7 +255,16 @@ func (o *ObjectTemplate) setPropertyInterceptor(indexed int, h PropertyIntercept
 	// table indices as the recording did.
 	getter, setter, query, deleter := ref(h.Getter), ref(h.Setter), ref(h.Query), ref(h.Deleter)
 	enumerator, definer, descriptor := ref(h.Enumerator), ref(h.Definer), ref(h.Descriptor)
-	if o.replayed {
+	ops := ""
+	for _, r := range []C.int{getter, setter, query, deleter, enumerator, definer, descriptor} {
+		if r == noCallback {
+			ops += "-"
+		} else {
+			o.nameCallback(int(r), "interceptor")
+			ops += "+"
+		}
+	}
+	if !o.mutate("SetPropertyInterceptor", func() []string { return []string{strconv.Itoa(indexed), ops, strconv.Itoa(int(h.Flags))} }) {
 		return
 	}
 	C.ObjectTemplateSetPropertyInterceptor(o.ptr, C.int(indexed),
@@ -270,7 +281,7 @@ func (o *ObjectTemplate) setPropertyInterceptor(indexed int, h PropertyIntercept
 // The prototype is fixed when the instance is made: give it by instantiating
 // through a FunctionTemplate whose function's "prototype" is set first.
 func (o *ObjectTemplate) SetImmutableProto() {
-	if o.replayed {
+	if !o.mutate("SetImmutableProto", nil) {
 		return
 	}
 	C.ObjectTemplateSetImmutableProto(o.ptr)

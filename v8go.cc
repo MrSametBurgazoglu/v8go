@@ -129,6 +129,10 @@ struct m_ctx {
   // hook for the rest of the object (HTML's import.meta.resolve).
   // ContextSetImportMetaInitializer.
   Global<Function> importMetaInit;
+  // collected is set when V8 has collected a context made weak by
+  // ContextSetWeak; weak_token is what its collection reported.
+  bool collected = false;
+  int64_t weak_token = 0;
 };
 
 static void contextDelete(m_ctx* ctx);
@@ -173,6 +177,9 @@ struct m_value {
   // weak_token is what a token-weak handle reports when it is collected
   // (ValueSetWeakToken); zero otherwise.
   int64_t weak_token = 0;
+  // weakened marks a handle ContextWeakenValues made weak, for
+  // ContextStrengthenValues to take back.
+  bool weakened = false;
 };
 
 // contextDelete deletes a context's struct, and any value tracked in it after
@@ -2406,6 +2413,124 @@ static void weakTokenCallback(const WeakCallbackInfo<m_value>& info) {
   }
   delete val;
   goWeakTokenCallback(token);
+}
+
+// contextWeakCallback runs when V8 collects a context ContextSetWeak made
+// weak: nothing reaches its native context any more. The m_ctx stays for
+// ContextFree, which an embedder told of the collection calls as it would for
+// any context; nothing else may be done with it.
+static void contextWeakCallback(const WeakCallbackInfo<m_ctx>& info) {
+  m_ctx* ctx = info.GetParameter();
+  if (ctx == nullptr) {
+    return;
+  }
+  ctx->ptr.Reset();
+  ctx->collected = true;
+  goContextCollectedToken(ctx->weak_token);
+}
+
+void ContextSetWeak(ContextPtr ctx, int64_t token) {
+  if (ctx == nullptr || ctx->ptr.IsEmpty()) {
+    return;
+  }
+  // The module map holds the context's modules strongly, and every module
+  // its realm: a weak context has nothing left to import into.
+  for (auto& record : ctx->moduleRecords) {
+    record.second.Reset();
+  }
+  ctx->moduleRecords.clear();
+  for (auto& failed : ctx->moduleCompileErrors) {
+    failed.second.Reset();
+  }
+  ctx->moduleCompileErrors.clear();
+  ctx->importMetaInit.Reset();
+  ctx->weak_token = token;
+  ctx->ptr.SetWeak(ctx, contextWeakCallback, WeakCallbackType::kParameter);
+}
+
+void ContextClearWeak(ContextPtr ctx) {
+  if (ctx == nullptr || ctx->ptr.IsEmpty() || !ctx->ptr.IsWeak()) {
+    return;
+  }
+  ctx->ptr.ClearWeak<m_ctx>();
+}
+
+// ContextStrongObjectCount counts the values tracked in ctx that hold an
+// object strongly: the handles that keep a weak context from being collected
+// when the object is the context's own.
+int ContextStrongObjectCount(ContextPtr ctx) {
+  if (ctx == nullptr) {
+    return 0;
+  }
+  Isolate* iso = ctx->iso;
+  Locker locker(iso);
+  Isolate::Scope isolate_scope(iso);
+  HandleScope handle_scope(iso);
+  int n = 0;
+  for (auto& entry : ctx->vals) {
+    m_value* val = entry.second;
+    if (val == nullptr || val->ptr.IsEmpty() || val->ptr.IsWeak()) {
+      continue;
+    }
+    if (val->ptr.Get(iso)->IsObject()) {
+      n++;
+    }
+  }
+  return n;
+}
+
+// weakenedValueCallback runs when V8 collects an object a weakened handle
+// named: the handle is emptied, and the m_value stays for whoever releases it.
+static void weakenedValueCallback(const WeakCallbackInfo<m_value>& info) {
+  m_value* val = info.GetParameter();
+  if (val != nullptr) {
+    val->ptr.Reset();
+  }
+}
+
+// ContextWeakenValues makes every strong handle on an object tracked in ctx
+// weak, so that none of them keeps the context's realm alive. A handle whose
+// object is collected becomes empty; ContextStrengthenValues makes the rest
+// strong again.
+void ContextWeakenValues(ContextPtr ctx) {
+  if (ctx == nullptr) {
+    return;
+  }
+  Isolate* iso = ctx->iso;
+  Locker locker(iso);
+  Isolate::Scope isolate_scope(iso);
+  HandleScope handle_scope(iso);
+  for (auto& entry : ctx->vals) {
+    m_value* val = entry.second;
+    if (val == nullptr || val->ptr.IsEmpty() || val->ptr.IsWeak()) {
+      continue;
+    }
+    if (!val->ptr.Get(iso)->IsObject()) {
+      continue;
+    }
+    val->weakened = true;
+    val->ptr.SetWeak(val, weakenedValueCallback, WeakCallbackType::kParameter);
+  }
+}
+
+void ContextStrengthenValues(ContextPtr ctx) {
+  if (ctx == nullptr) {
+    return;
+  }
+  for (auto& entry : ctx->vals) {
+    m_value* val = entry.second;
+    if (val == nullptr || !val->weakened) {
+      continue;
+    }
+    val->weakened = false;
+    if (!val->ptr.IsEmpty() && val->ptr.IsWeak()) {
+      val->ptr.ClearWeak<m_value>();
+    }
+  }
+}
+
+int ContextCollected(ContextPtr ctx) {
+  return ctx != nullptr && ctx->collected ? 1 : 0;
 }
 
 void ValueSetWeakToken(ValuePtr ptr, int64_t token) {

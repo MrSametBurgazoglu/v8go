@@ -480,6 +480,16 @@ extern void ValueSetWeakReleasing(ValuePtr ptr);
 // when V8 collects the value the handle is freed and token goes to the
 // process's weak token handler (goWeakTokenCallback).
 extern void ValueSetWeakToken(ValuePtr ptr, int64_t token);
+// ContextSetWeak makes the context's own handle on its V8 context weak: once
+// nothing else reaches the context, V8 collects it, and token goes to the
+// process's context handler (goContextCollectedToken). ContextClearWeak makes
+// it strong again; ContextCollected reports the collection.
+extern void ContextSetWeak(ContextPtr ctx, int64_t token);
+extern void ContextClearWeak(ContextPtr ctx);
+extern int ContextCollected(ContextPtr ctx);
+extern int ContextStrongObjectCount(ContextPtr ctx);
+extern void ContextWeakenValues(ContextPtr ctx);
+extern void ContextStrengthenValues(ContextPtr ctx);
 extern RtnValue FunctionTemplateGetFunction(TemplatePtr ptr,
                                             ContextPtr ctx_ptr);
 // Like TemplateSetValue, but targets the FunctionTemplate's prototype so

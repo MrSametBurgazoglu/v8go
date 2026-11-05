@@ -124,3 +124,45 @@ func TestDynamicImportEvaluationErrorIsHandledOnce(t *testing.T) {
 		t.Errorf("caught %s with %d unhandled rejections, want boom and 0", caught.String(), unhandled)
 	}
 }
+
+// A resolver may leave an import() pending and settle it from a later task:
+// nothing the page queued is held back meanwhile, and the promise settles with
+// what it is finally told.
+func TestDynamicImportSettlesLater(t *testing.T) {
+	iso := v8.NewIsolate()
+	defer iso.Dispose()
+	ctx := v8.NewContext(iso)
+	defer ctx.Close()
+	var tickets []int64
+	ctx.SetDynamicImportResolver(func(req v8.DynamicImport) (string, *v8.DynamicImportFailure) {
+		ticket := int64(len(tickets) + 1)
+		tickets = append(tickets, ticket)
+		return "", &v8.DynamicImportFailure{Pending: &v8.DynamicImportPending{Ticket: ticket}}
+	})
+	ctx.RegisterModule("mod", "export const a = 7;")
+	if _, err := ctx.RunScript(`
+		globalThis.seen = 'pending';
+		import('mod').then(m => { seen = 'value ' + m.a; });
+		import('other').catch(e => { globalThis.failed = e.name + ' ' + e.message; });
+	`, "t.js"); err != nil {
+		t.Fatal(err)
+	}
+	ctx.PerformMicrotaskCheckpoint()
+	if got, _ := ctx.RunScript(`seen`, "r.js"); got.String() != "pending" {
+		t.Fatalf("settled before it was told: %s", got)
+	}
+	if len(tickets) != 2 {
+		t.Fatalf("tickets %v", tickets)
+	}
+	ctx.ResumeDynamicImport(tickets[0], "mod", nil)
+	ctx.ResumeDynamicImport(tickets[1], "", &v8.DynamicImportFailure{Kind: v8.DynamicImportTypeError, Message: "no"})
+	// A second answer to a settled ticket does nothing.
+	ctx.ResumeDynamicImport(tickets[1], "mod", nil)
+	ctx.PerformMicrotaskCheckpoint()
+	if got, _ := ctx.RunScript(`seen`, "r.js"); got.String() != "value 7" {
+		t.Errorf("seen = %s", got)
+	}
+	if got, _ := ctx.RunScript(`failed`, "r.js"); got.String() != "TypeError no" {
+		t.Errorf("failed = %s", got)
+	}
+}

@@ -98,10 +98,41 @@ const (
 	DynamicImportSyntaxError
 )
 
+// DynamicImportPending is a resolver's answer that it will settle the import()
+// later, from a task, with Context.ResumeDynamicImport and this Ticket: HTML's
+// import() does not finish inside the microtask checkpoint it was called in.
+// It is returned the way a failure is. Tickets are the embedder's, unique per
+// context.
+type DynamicImportPending struct {
+	Ticket int64
+}
+
 // DynamicImportFailure is a resolver's refusal of an import().
 type DynamicImportFailure struct {
 	Kind    DynamicImportErrorKind
 	Message string
+	// Pending, when set, makes this no failure at all: the import() stays
+	// unsettled until ResumeDynamicImport is called with its ticket.
+	Pending *DynamicImportPending
+}
+
+// ResumeDynamicImport settles an import() whose resolver answered Pending: with
+// the registry key it now names, or with failure. The promise settles from a
+// microtask, as any other import() does; the caller runs the checkpoint. A
+// ticket already settled, or a context that was closed, does nothing.
+func (c *Context) ResumeDynamicImport(ticket int64, key string, failure *DynamicImportFailure) {
+	if c == nil || c.ptr == nil {
+		return
+	}
+	ckey := C.CString(key)
+	defer C.free(unsafe.Pointer(ckey))
+	if failure != nil {
+		msg := C.CString(failure.Message)
+		defer C.free(unsafe.Pointer(msg))
+		C.ContextResumeDynamicImport(c.ptr, C.longlong(ticket), ckey, C.int(failure.Kind), msg)
+		return
+	}
+	C.ContextResumeDynamicImport(c.ptr, C.longlong(ticket), ckey, 0, nil)
 }
 
 // dynamicImportResolvers holds the import() resolver for each context.
@@ -134,7 +165,7 @@ func (c *Context) SetDynamicImportResolver(resolve func(DynamicImport) (string, 
 
 //export goResolveDynamicImport
 func goResolveDynamicImport(ctxPtr C.ContextPtr, specifier *C.char, referrer *C.char,
-	attrs **C.char, nattrs C.int, outKey **C.char, outErrKind *C.int, outErrMsg **C.char) C.int {
+	attrs **C.char, nattrs C.int, outKey **C.char, outErrKind *C.int, outErrMsg **C.char, outTicket *C.longlong) C.int {
 	entry, ok := dynamicImportResolvers.Load(ctxPtr)
 	if !ok {
 		return 0
@@ -152,6 +183,10 @@ func goResolveDynamicImport(ctxPtr C.ContextPtr, specifier *C.char, referrer *C.
 		}
 	}
 	key, failure := resolve(request)
+	if failure != nil && failure.Pending != nil {
+		*outTicket = C.longlong(failure.Pending.Ticket)
+		return 3
+	}
 	if failure != nil {
 		*outErrKind = C.int(failure.Kind)
 		*outErrMsg = C.CString(failure.Message)

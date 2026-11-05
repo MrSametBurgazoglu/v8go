@@ -110,6 +110,9 @@ struct m_ctx {
   // a parse error"; html/semantics/scripting-1/the-script-element/module/
   // dynamic-import/dynamic-imports-script-error.html).
   std::unordered_map<std::string, Global<Value>> moduleCompileErrors;
+  // The import() calls the embedder is still loading, by the ticket its
+  // resolver answered with (ContextResumeDynamicImport).
+  std::unordered_map<long long, Global<Promise::Resolver>> pendingImports;
   Persistent<Context> ptr;
   long nextValId;
   // use_depth counts the C frames on the stack that are working in this
@@ -987,11 +990,12 @@ static MaybeLocal<Promise> hostImportModuleDynamically(
     char* out_key = nullptr;
     int out_err_kind = 0;
     char* out_err_msg = nullptr;
+    long long out_ticket = 0;
     int handled = goResolveDynamicImport(
         ctx, const_cast<char*>(spec_cstr), const_cast<char*>(referrer_cstr),
         attr_ptrs.empty() ? nullptr : attr_ptrs.data(),
         static_cast<int>(attr_strings.size() / 2), &out_key, &out_err_kind,
-        &out_err_msg);
+        &out_err_msg, &out_ticket);
     if (handled == 2) {
       Local<String> msg =
           String::NewFromUtf8(iso, out_err_msg ? out_err_msg : "",
@@ -1010,6 +1014,13 @@ static MaybeLocal<Promise> hostImportModuleDynamically(
           error = Exception::Error(msg);
       }
       return deferDynamicImportFailure(context, resolver, error);
+    }
+    if (handled == 3) {
+      // The embedder loads the module from a later task and settles the
+      // promise then: HTML's import() does not finish inside the microtask
+      // checkpoint it was called in.
+      ctx->pendingImports[out_ticket].Reset(iso, resolver);
+      return resolver->GetPromise();
     }
     if (handled == 1) {
       std::string key = out_key ? std::string(out_key) : std::string(spec_cstr);
@@ -3696,6 +3707,10 @@ void ContextFree(ContextPtr ctx) {
     failed.second.Reset();
   }
   ctx->moduleCompileErrors.clear();
+  for (auto& pending : ctx->pendingImports) {
+    pending.second.Reset();
+  }
+  ctx->pendingImports.clear();
 
   // Freed from inside a frame still working in it: that frame writes through
   // the struct on its way out, so it outlives the free until the frame leaves.
@@ -3706,6 +3721,54 @@ void ContextFree(ContextPtr ctx) {
   contextDelete(ctx);
 }
 
+
+// ContextResumeDynamicImport settles an import() whose resolver answered with
+// a ticket, the way the host hook would have: the registry key imports and
+// evaluates from a microtask, and an error rejects from one. The caller runs
+// the checkpoint. err_msg nullptr means key names the module.
+void ContextResumeDynamicImport(ContextPtr ctx, long long ticket,
+                                const char* key, int err_kind,
+                                const char* err_msg) {
+  LOCAL_CONTEXT(ctx);
+  auto found = ctx->pendingImports.find(ticket);
+  if (found == ctx->pendingImports.end()) {
+    return;
+  }
+  Local<Promise::Resolver> resolver = found->second.Get(iso);
+  found->second.Reset();
+  ctx->pendingImports.erase(found);
+  Local<Value> error;
+  if (err_msg == nullptr && ctx->modules.find(key) == ctx->modules.end() &&
+      ctx->moduleRecords.find(key) == ctx->moduleRecords.end()) {
+    std::string missing = "Failed to fetch dynamically imported module: ";
+    missing += key;
+    error = Exception::TypeError(
+        String::NewFromUtf8(iso, missing.c_str(), NewStringType::kNormal)
+            .ToLocalChecked());
+  } else if (err_msg != nullptr) {
+    Local<String> msg =
+        String::NewFromUtf8(iso, err_msg, NewStringType::kNormal)
+            .ToLocalChecked();
+    switch (err_kind) {
+      case 1:
+        error = Exception::TypeError(msg);
+        break;
+      case 2:
+        error = Exception::SyntaxError(msg);
+        break;
+      default:
+        error = Exception::Error(msg);
+    }
+  }
+  if (!error.IsEmpty()) {
+    deferDynamicImportFailure(local_ctx, resolver, error);
+    return;
+  }
+  Local<String> key_str;
+  if (String::NewFromUtf8(iso, key, NewStringType::kNormal).ToLocal(&key_str)) {
+    deferDynamicImport(local_ctx, resolver, key_str);
+  }
+}
 
 RtnValue RunScript(ContextPtr ctx,
                    const char* source,

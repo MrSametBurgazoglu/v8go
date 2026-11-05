@@ -313,6 +313,9 @@ extern RtnValue JSONParse(ContextPtr ctx_ptr, const char* str);
 const char* JSONStringify(ContextPtr ctx_ptr, ValuePtr val_ptr);
 extern ValuePtr ContextGlobal(ContextPtr ctx_ptr);
 extern ValuePtr ContextTakeException(ContextPtr ctx_ptr);
+extern void ContextResumeDynamicImport(ContextPtr ctx, long long ticket,
+                                       const char* key, int err_kind,
+                                       const char* err_msg);
 
 // ContextKeepGlobal detaches |ctx|'s global proxy and parks it under |ref| —
 // the context's own reference number — for a later NewContextAdoptingGlobal

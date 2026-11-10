@@ -74,6 +74,15 @@ func (fn *Function) NewInstance(args ...Valuer) (*Object, error) {
 	return objectResult(fn.ctx, rtn)
 }
 
+// ScriptID is the id of the script fn was compiled from, and 0
+// (v8::UnboundScript::kNoScriptId) for a function no script defines: one of
+// V8's built-ins, or a function made from a FunctionTemplate. Unlike
+// Function.prototype.toString, it tells a built-in from JavaScript compiled
+// as an extension, which prints as native code too.
+func (fn *Function) ScriptID() int {
+	return int(C.FunctionScriptId(fn.ptr))
+}
+
 // Return the source map url for a function.
 func (fn *Function) SourceMapUrl() *Value {
 	ptr := C.FunctionSourceMapUrl(fn.ptr)

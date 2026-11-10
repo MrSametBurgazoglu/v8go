@@ -765,6 +765,7 @@ extern RtnValue FunctionCallInCreationContext(ValuePtr ptr,
                                               ValuePtr argv[]);
 RtnValue FunctionNewInstance(ValuePtr ptr, int argc, ValuePtr args[]);
 ValuePtr FunctionSourceMapUrl(ValuePtr ptr);
+int FunctionScriptId(ValuePtr ptr);
 extern void FunctionSetName(ValuePtr ptr, const char* name, int len);
 
 const char* Version();

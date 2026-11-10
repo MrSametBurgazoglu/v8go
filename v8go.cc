@@ -5242,6 +5242,11 @@ ValuePtr FunctionSourceMapUrl(ValuePtr ptr) {
   return tracked_value(ctx, rtnval);
 }
 
+int FunctionScriptId(ValuePtr ptr) {
+  LOCAL_VALUE(ptr)
+  return Local<Function>::Cast(value)->ScriptId();
+}
+
 void FunctionSetName(ValuePtr ptr, const char* name, int len) {
   LOCAL_VALUE(ptr)
   Local<Function> fn = Local<Function>::Cast(value);

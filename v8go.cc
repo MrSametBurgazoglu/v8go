@@ -1514,6 +1514,48 @@ RtnUnboundScript IsolateCompileUnboundScript(IsolatePtr iso,
   return rtn;
 }
 
+// v8::debug::CompileInspectorScript, from V8's debug interface
+// (src/debug/debug-interface.h, not a public header): it compiles a script of
+// type Script::Type::kInspector, which -- like an extension's -- is not user
+// JavaScript to V8. Its functions print as native code and its frames stay out
+// of stack traces, and unlike an extension's it is an ordinary script in every
+// other way: compiled when asked, run in any context, kept by a startup
+// snapshot. Declared with C++ linkage: this part of the file is extern "C".
+extern "C++" {
+namespace v8 {
+namespace debug {
+MaybeLocal<UnboundScript> CompileInspectorScript(Isolate* isolate,
+                                                 Local<String> source);
+}  // namespace debug
+}  // namespace v8
+}
+
+RtnUnboundScript IsolateCompileBuiltinScript(IsolatePtr iso,
+                                             const char* s,
+                                             int s_len) {
+  ISOLATE_SCOPE_INTERNAL_CONTEXT(iso);
+  TryCatch try_catch(iso);
+  Local<Context> local_ctx = ctx->ptr.Get(iso);
+  Context::Scope context_scope(local_ctx);
+
+  RtnUnboundScript rtn = {};
+  Local<String> src;
+  if (!String::NewFromUtf8(iso, s, NewStringType::kNormal, s_len)
+           .ToLocal(&src)) {
+    rtn.error = ExceptionError(try_catch, iso, local_ctx);
+    return rtn;
+  }
+  Local<UnboundScript> unbound_script;
+  if (!debug::CompileInspectorScript(iso, src).ToLocal(&unbound_script)) {
+    rtn.error = ExceptionError(try_catch, iso, local_ctx);
+    return rtn;
+  }
+  m_unboundScript* us = new m_unboundScript;
+  us->ptr.Reset(iso, unbound_script);
+  rtn.ptr = tracked_unbound_script(ctx, us);
+  return rtn;
+}
+
 // IsolateCheckModuleSyntax parses s as a module and keeps nothing: what an
 // embedder that fetches a module graph itself needs to know before it fetches
 // a module's imports, since a module that does not parse has none.
@@ -3807,6 +3849,39 @@ RtnValue RunScriptAt(ContextPtr ctx,
   }
   Local<Value> result;
   if (!script->Run(local_ctx).ToLocal(&result)) {
+    rtn.error = ExceptionError(try_catch, iso, local_ctx);
+    return rtn;
+  }
+  m_value* val = new m_value;
+  val->id = 0;
+  val->iso = iso;
+  val->ctx = ctx;
+  val->ptr = Global<Value>(iso, result);
+
+  rtn.value = tracked_value(ctx, val);
+  return rtn;
+}
+
+// RunBuiltinScript is RunScript for the embedder's own code: compiled as
+// IsolateCompileBuiltinScript compiles, bound to ctx and run, keeping no
+// handle to the script.
+RtnValue RunBuiltinScript(ContextPtr ctx, const char* source, int source_len) {
+  LOCAL_CONTEXT(ctx);
+
+  RtnValue rtn = {};
+  Local<String> src;
+  if (!String::NewFromUtf8(iso, source, NewStringType::kNormal, source_len)
+           .ToLocal(&src)) {
+    rtn.error = ExceptionError(try_catch, iso, local_ctx);
+    return rtn;
+  }
+  Local<UnboundScript> unbound;
+  if (!debug::CompileInspectorScript(iso, src).ToLocal(&unbound)) {
+    rtn.error = ExceptionError(try_catch, iso, local_ctx);
+    return rtn;
+  }
+  Local<Value> result;
+  if (!unbound->BindToCurrentContext()->Run(local_ctx).ToLocal(&result)) {
     rtn.error = ExceptionError(try_catch, iso, local_ctx);
     return rtn;
   }

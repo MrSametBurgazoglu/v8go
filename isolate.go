@@ -454,6 +454,29 @@ func (i *Isolate) CompileUnboundScript(source, origin string, opts CompileOption
 	}, nil
 }
 
+// CompileBuiltinScript compiles source as the embedder's own built-in code
+// rather than user JavaScript: a script of V8's inspector type, as
+// v8::debug::CompileInspectorScript compiles one. Its functions are built-ins
+// to V8 the way an extension's are -- Function.prototype.toString answers
+// "function f() { [native code] }" for every one of them, and their frames
+// stay out of Error.stack and the structured stack trace -- yet it is an
+// ordinary script otherwise: compiled when asked, run in any context of the
+// isolate (UnboundScript.Run), and kept by a startup snapshot, which an
+// extension is not (V8 installs no extension in a snapshot creator's
+// contexts).
+//
+// The script has no name and takes no code cache. V8 keeps it in the
+// isolate's compilation cache, keyed by its text.
+func (i *Isolate) CompileBuiltinScript(source string) (*UnboundScript, error) {
+	cSource := C.CString(source)
+	defer C.free(unsafe.Pointer(cSource))
+	rtn := C.IsolateCompileBuiltinScript(i.ptr, cSource, C.int(len(source)))
+	if rtn.ptr == nil {
+		return nil, newJSError(rtn.error)
+	}
+	return &UnboundScript{ptr: rtn.ptr, iso: i}, nil
+}
+
 // GetHeapStatistics returns heap statistics for an isolate.
 func (i *Isolate) GetHeapStatistics() HeapStatistics {
 	hs := C.IsolationGetHeapStatistics(i.ptr)

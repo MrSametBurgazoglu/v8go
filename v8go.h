@@ -251,6 +251,11 @@ extern RtnUnboundScript IsolateCompileUnboundScript(IsolatePtr iso_ptr,
                                                     int source_len,
                                                     const char* origin,
                                                     CompileOptions options);
+// IsolateCompileBuiltinScript compiles source as the embedder's own code: a
+// script V8 does not count as user JavaScript (v8::debug::CompileInspectorScript).
+extern RtnUnboundScript IsolateCompileBuiltinScript(IsolatePtr iso_ptr,
+                                                    const char* source,
+                                                    int source_len);
 extern ScriptCompilerCachedData* UnboundScriptCreateCodeCache(
     IsolatePtr iso_ptr,
     UnboundScriptPtr us_ptr);
@@ -301,6 +306,11 @@ extern RtnValue RunScript(ContextPtr ctx_ptr,
                           const char* source,
                           int source_len,
                           const char* origin);
+// RunBuiltinScript is RunScript for a script compiled as the embedder's own
+// code (IsolateCompileBuiltinScript).
+extern RtnValue RunBuiltinScript(ContextPtr ctx_ptr,
+                                 const char* source,
+                                 int source_len);
 // RunScriptAt is RunScript with the script's line and column offsets in its
 // resource (ScriptOrigin's resource_line_offset/resource_column_offset).
 extern RtnValue RunScriptAt(ContextPtr ctx_ptr,

@@ -173,6 +173,19 @@ func (c *Context) RunScript(source string, origin string) (*Value, error) {
 	return valueResult(c, rtn)
 }
 
+// RunBuiltinScript is RunScript for the embedder's own code: the script is
+// compiled as Isolate.CompileBuiltinScript compiles one, so the functions it
+// defines are built-ins to V8 (native code to Function.prototype.toString,
+// no frames in a stack trace), then run in c. It has no name, and keeps no
+// handle to the compiled script; V8's compilation cache dedupes a text run
+// again.
+func (c *Context) RunBuiltinScript(source string) (*Value, error) {
+	cSource := C.CString(source)
+	defer C.free(unsafe.Pointer(cSource))
+	rtn := C.RunBuiltinScript(c.ptr, cSource, C.int(len(source)))
+	return valueResult(c, rtn)
+}
+
 // RunScriptAt is RunScript for a script that does not start at the top of
 // its resource: an inline <script> in a document. lineOffset and
 // columnOffset (from zero; the column applies to the first line) place it,

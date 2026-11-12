@@ -33,11 +33,11 @@ var builtinProbes = map[string]string{
 	`String(__builtins.lazyNeverRun)`:                     "function lazyNeverRun() { [native code] }",
 	`__builtins.plain(2, 3) + __builtins.lazyNeverRun(4)`: "13",
 	`new __builtins.Klass().k`:                            "1",
-	`String(function userFn() { return 1; })`:            "function userFn() { return 1; }",
+	`String(function userFn() { return 1; })`:             "function userFn() { return 1; }",
 	// A frame of the built-in code does not show in a page's stack.
-	`(function pageFn() { try { __builtins.throwThrough(function cb() { throw new Error('x'); }); } catch (e) { return /throwThrough/.test(e.stack) + ':' + /cb/.test(e.stack) + ':' + /pageFn/.test(e.stack); } })()`: "false:true:true",
+	`(function pageFn() { try { __builtins.throwThrough(function cb() { throw new Error('x'); }); } catch (e) { return /throwThrough/.test(e.stack) + ':' + /cb/.test(e.stack) + ':' + /pageFn/.test(e.stack); } })()`:                                                                                                                               "false:true:true",
 	`(function () { let frames; const o = Error.prepareStackTrace; Error.prepareStackTrace = (e, s) => s; try { __builtins.throwThrough(function cb() { frames = new Error().stack.map(f => String(f.getFunctionName())); }); } finally { Error.prepareStackTrace = o; } return frames.includes('throwThrough') + ':' + frames.includes('cb'); })()`: "false:true",
-	`(function () { const o = {}; __builtins.throwThrough(function cb() { Error.captureStackTrace(o); }); return /throwThrough/.test(o.stack); })()`: "false",
+	`(function () { const o = {}; __builtins.throwThrough(function cb() { Error.captureStackTrace(o); }); return /throwThrough/.test(o.stack); })()`:                                                                                                                                                                                                 "false",
 }
 
 func checkBuiltinProbes(t *testing.T, who string, ctx *v8.Context) {

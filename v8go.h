@@ -784,6 +784,10 @@ extern int IsolatePumpMessageLoop(IsolatePtr iso);
 extern int IsolateEnteredOrMicrotaskContextRef(IsolatePtr iso);
 extern int IsolateIncumbentContextRef(IsolatePtr iso);
 extern void IsolateLowMemoryNotification(IsolatePtr iso);
+// The process allocator's free memory, back to the system. 1 when the linked
+// V8 archive replaces malloc with PartitionAlloc and the reclaim ran, 0 when
+// there is nothing to call.
+extern int ReclaimMallocMemory(int aggressive);
 extern void IsolateClearKeptObjects(IsolatePtr iso);
 extern void ValueSetWeak(ValuePtr ptr);
 extern void ValueClearWeak(ValuePtr ptr);

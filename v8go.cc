@@ -5555,6 +5555,56 @@ void IsolateLowMemoryNotification(IsolatePtr iso) {
   iso->LowMemoryNotification();
 }
 
+// The archive this binding links (deps/<os>_<arch>/libv8.a) is V8's monolith
+// with PartitionAlloc as the process allocator: its shim defines malloc, free
+// and operator new, so every native allocation in the process -- V8's zones,
+// and whatever else is linked beside it -- comes from PartitionAlloc.
+//
+// PartitionAlloc does not give memory back on free. A freed slot stays in its
+// thread's cache or its slot span, and an emptied span stays committed, until
+// someone asks for a reclaim: in Chromium a timer in every process does
+// (base::allocator's MemoryReclaimerSupport). A standalone embedder has no
+// such timer, so without this call the process holds its allocator's
+// high-water mark for life.
+//
+// The three entry points are declared here rather than included: the
+// archive's headers for them are not shipped, and all three are plain
+// external symbols. They are weak so that an archive built without the shim
+// still links, and the call then answers 0.
+extern "C++" {
+namespace allocator_shim {
+__attribute__((weak)) void EnablePartitionAllocMemoryReclaimer();
+}
+namespace partition_alloc {
+class MemoryReclaimer {
+ public:
+  __attribute__((weak)) static MemoryReclaimer* Instance();
+  __attribute__((weak)) void ReclaimFast();
+  __attribute__((weak)) void ReclaimAll();
+};
+}  // namespace partition_alloc
+}  // extern "C++"
+
+int ReclaimMallocMemory(int aggressive) {
+  if (&allocator_shim::EnablePartitionAllocMemoryReclaimer == nullptr ||
+      &partition_alloc::MemoryReclaimer::Instance == nullptr) {
+    return 0;
+  }
+  // Registering the malloc partitions with the reclaimer is once per
+  // process; a second registration of the same partition is an error.
+  static std::once_flag registered;
+  std::call_once(registered,
+                 [] { allocator_shim::EnablePartitionAllocMemoryReclaimer(); });
+  partition_alloc::MemoryReclaimer* reclaimer =
+      partition_alloc::MemoryReclaimer::Instance();
+  if (aggressive) {
+    reclaimer->ReclaimAll();
+  } else {
+    reclaimer->ReclaimFast();
+  }
+  return 1;
+}
+
 // WeakRef.deref() keeps its target alive until the end of the current job;
 // the embedder marks that end by calling this, after each microtask
 // checkpoint. An embedder that never does keeps every deref'd object alive

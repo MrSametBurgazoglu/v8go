@@ -34,6 +34,9 @@ type StartupBlob struct {
 	kinds []byte
 	// Size is the blob's size in bytes, V8's part of it.
 	Size int
+	// release is set for a blob whose bytes are the caller's
+	// (NewStartupBlobBorrowed): Free calls it instead of freeing.
+	release func()
 }
 
 // NewStartupBlob takes a blob CreateBlob or CreateBlobContexts made.
@@ -55,13 +58,49 @@ func NewStartupBlob(blob []byte) (*StartupBlob, error) {
 	}, nil
 }
 
-// Free releases the blob's C memory. Every isolate made from it must have
-// been disposed first; a freed blob makes no more isolates.
+// NewStartupBlobBorrowed is NewStartupBlob without the copy: the isolates
+// made from the blob read the caller's bytes where they are.
+//
+// For a blob that is already somewhere it can stay -- a saved one in a file
+// mapping, which every process restoring from the same file then shares
+// instead of holding a private copy each. The bytes must not be memory the Go
+// collector owns: V8 keeps the pointer for the life of every isolate made
+// from the blob. They must stay as they are until Free, which calls release
+// (nil for none) once the caller has disposed the last of those isolates.
+func NewStartupBlobBorrowed(blob []byte, release func()) (*StartupBlob, error) {
+	initializeIfNecessary()
+	if len(blob) < 4 {
+		return nil, errors.New("v8go: not a snapshot")
+	}
+	n := int(blob[0]) | int(blob[1])<<8 | int(blob[2])<<16 | int(blob[3])<<24
+	if n < 0 || 4+n >= len(blob) {
+		return nil, errors.New("v8go: snapshot header is truncated")
+	}
+	v8blob := blob[4+n:]
+	if release == nil {
+		release = func() {}
+	}
+	return &StartupBlob{
+		data:    (*C.char)(unsafe.Pointer(&v8blob[0])),
+		size:    len(v8blob),
+		kinds:   append([]byte(nil), blob[4:4+n]...),
+		Size:    len(v8blob),
+		release: release,
+	}, nil
+}
+
+// Free releases the blob's memory: C memory for a blob NewStartupBlob copied,
+// the caller's release for a borrowed one. Every isolate made from it must
+// have been disposed first; a freed blob makes no more isolates.
 func (b *StartupBlob) Free() {
 	if b == nil || b.data == nil {
 		return
 	}
-	C.free(unsafe.Pointer(b.data))
+	if b.release != nil {
+		b.release()
+	} else {
+		C.free(unsafe.Pointer(b.data))
+	}
 	b.data = nil
 }
 

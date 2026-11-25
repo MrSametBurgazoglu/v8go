@@ -2,8 +2,10 @@ package v8go_test
 
 import (
 	"fmt"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	v8 "github.com/MrSametBurgazoglu/v8go"
 )
@@ -364,4 +366,33 @@ func BenchmarkStringArgMethod(b *testing.B) {
 		func(info *v8.FastCallbackInfo) {
 			info.ReturnString(attrs[info.String(0)])
 		})
+}
+
+// A fast callback's result buffer goes with the thread it was made on. Go
+// retires a thread when a goroutine exits locked to it, and JavaScript run
+// from goroutines that come and go left one 64 KiB buffer behind per thread:
+// a long-running embedder's malloc grew without end.
+func TestFastCallbackBufferGoesWithItsThread(t *testing.T) {
+	_, ctx := fastFixture(t, "", func(info *v8.FastCallbackInfo) { info.ReturnString("x") })
+	before := v8.FastRetBuffersLive()
+	const threads = 40
+	for i := 0; i < threads; i++ {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			// Exiting while locked retires this OS thread.
+			runtime.LockOSThread()
+			run(t, ctx, "f()")
+		}()
+		<-done
+	}
+	// A thread's exit, and with it the buffer's destructor, follows the
+	// goroutine's end.
+	deadline := time.Now().Add(2 * time.Second)
+	for v8.FastRetBuffersLive()-before > 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if left := v8.FastRetBuffersLive() - before; left > 2 {
+		t.Errorf("%d result buffers left behind by %d retired threads, want at most 2", left, threads)
+	}
 }

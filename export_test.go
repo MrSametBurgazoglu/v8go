@@ -25,3 +25,6 @@ func LiveExternalStringPins() int {
 	defer extPinLock.Unlock()
 	return len(extPins)
 }
+
+// FastRetBuffersLive is exported for testing only.
+var FastRetBuffersLive = fastRetBuffersLive

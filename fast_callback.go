@@ -453,3 +453,7 @@ func goWeakTokenCallback(token C.int64_t) {
 		fn(int64(token))
 	}
 }
+
+// fastRetBuffersLive is how many threads hold a fast callback's result
+// buffer; each is freed with its thread.
+func fastRetBuffersLive() int { return int(C.FastRetBuffersLive()) }

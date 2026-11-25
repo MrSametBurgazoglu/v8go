@@ -465,6 +465,9 @@ typedef struct {
 extern TemplatePtr NewFastFunctionTemplate(IsolatePtr iso_ptr,
                                            int callback_ref,
                                            const char* spec);
+// FastRetBuffersLive is how many threads hold a fast callback's result
+// buffer. Test instrumentation.
+extern int FastRetBuffersLive();
 
 // ObjectTemplateNewWrapper is NewInstance, SetInternalField(0, field),
 // SetPrototype(proto) and n own properties keyed by the given handles, in one

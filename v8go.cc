@@ -6,6 +6,7 @@
 
 #include <stdio.h>
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -2218,10 +2219,42 @@ static bool fastDecode(Isolate* iso,
   return true;
 }
 
-// The per-isolate buffer a string result is written into. 64 KiB: a longer
-// result comes back as a minted value instead.
+// The buffer a string result is written into, one per thread that runs a
+// fast callback. 64 KiB: a longer result comes back as a minted value
+// instead.
+//
+// It is freed with its thread. A bare thread_local pointer was not, and Go
+// retires an OS thread whenever a goroutine exits while locked to it, so an
+// embedder whose JavaScript runs on a goroutine that moves between threads
+// leaks one buffer per thread it ever ran on: a YouTube tab lost 121 MiB of
+// malloc this way, 1,935 buffers, in two minutes. A cgo thread ends through
+// pthread, so thread-exit destructors run (runtime.mexit returns to the
+// thread's C entry when the thread has an OS stack).
 static const int kFastRetBufSize = 64 * 1024;
-static thread_local char* fastRetBuf = nullptr;
+static std::atomic<int> fastRetBufsLive{0};
+namespace {
+struct FastRetBuffer {
+  char* bytes = nullptr;
+  char* get() {
+    if (bytes == nullptr) {
+      bytes = static_cast<char*>(malloc(kFastRetBufSize));
+      fastRetBufsLive.fetch_add(1, std::memory_order_relaxed);
+    }
+    return bytes;
+  }
+  ~FastRetBuffer() {
+    if (bytes != nullptr) {
+      free(bytes);
+      fastRetBufsLive.fetch_sub(1, std::memory_order_relaxed);
+    }
+  }
+};
+}  // namespace
+static thread_local FastRetBuffer fastRetBuf;
+
+int FastRetBuffersLive() {
+  return fastRetBufsLive.load(std::memory_order_relaxed);
+}
 
 static void FastFunctionTemplateCallback(
     const FunctionCallbackInfo<Value>& info) {
@@ -2283,12 +2316,9 @@ static void FastFunctionTemplateCallback(
     }
   }
 
-  if (fastRetBuf == nullptr) {
-    fastRetBuf = static_cast<char*>(malloc(kFastRetBufSize));
-  }
   FastRet ret = {};
   ret.kind = FastRetUndefined;
-  ret.buf = fastRetBuf;
+  ret.buf = fastRetBuf.get();
   ret.cap = kFastRetBufSize;
 
   goFastCallback(ctx_ref, callback_ref, this_field0, args_count, args, &ret);

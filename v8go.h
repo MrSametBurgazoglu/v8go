@@ -815,6 +815,10 @@ extern CompiledWasmModulePtr WasmModuleObjectGetCompiledModule(ValuePtr ptr);
 extern ValuePtr NewWasmModuleObjectFromCompiled(ContextPtr ctx,
                                                 CompiledWasmModulePtr mod);
 extern void CompiledWasmModuleRelease(CompiledWasmModulePtr mod);
+extern int ValueIsWasmMemoryObject(ValuePtr ptr);
+extern BackingStorePtr WasmMemorySerialize(ValuePtr ptr, char** data, size_t* length);
+extern ValuePtr WasmMemoryDeserialize(ContextPtr ctx, const char* data, size_t length,
+                                      BackingStorePtr store);
 extern size_t TypedArrayByteOffset(ValuePtr ptr);
 extern size_t TypedArrayByteLength(ValuePtr ptr);
 extern void BackingStoreRelease(BackingStorePtr ptr);

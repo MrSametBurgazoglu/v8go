@@ -5678,6 +5678,117 @@ void CompiledWasmModuleRelease(CompiledWasmModulePtr mod) {
   delete mod;
 }
 
+/********** WebAssembly.Memory (shared) ***********/
+
+// A shared WebAssembly.Memory posted to another isolate. Its buffer is a
+// SharedArrayBuffer whose store can cross (v8BackingStore), but the Memory
+// object around it cannot be built through the public API: only V8's own
+// ValueDeserializer makes one (WasmMemoryObject::New), from the wire form
+// its ValueSerializer writes -- the maximum, the address type and the
+// buffer. So the Memory is serialized here with a delegate that hands the
+// buffer's store out instead of an id into a table, and deserialized in the
+// destination with one that hands the same store back.
+namespace {
+
+class WasmMemorySerializerDelegate : public ValueSerializer::Delegate {
+ public:
+  explicit WasmMemorySerializerDelegate(Isolate* iso) : iso_(iso) {}
+  void ThrowDataCloneError(Local<String> message) override {
+    iso_->ThrowException(Exception::Error(message));
+  }
+  Maybe<uint32_t> GetSharedArrayBufferId(
+      Isolate* iso, Local<SharedArrayBuffer> buffer) override {
+    auto backing = buffer->GetBackingStore();
+    if (store && store != backing) {
+      // One Memory has one buffer; anything else is not this wire form.
+      return Nothing<uint32_t>();
+    }
+    store = std::move(backing);
+    return Just<uint32_t>(0);
+  }
+  std::shared_ptr<v8::BackingStore> store;
+
+ private:
+  Isolate* iso_;
+};
+
+class WasmMemoryDeserializerDelegate : public ValueDeserializer::Delegate {
+ public:
+  explicit WasmMemoryDeserializerDelegate(std::shared_ptr<v8::BackingStore> s)
+      : store(std::move(s)) {}
+  MaybeLocal<SharedArrayBuffer> GetSharedArrayBufferFromId(
+      Isolate* iso, uint32_t id) override {
+    if (id != 0 || !store) {
+      return MaybeLocal<SharedArrayBuffer>();
+    }
+    return SharedArrayBuffer::New(iso, store);
+  }
+  std::shared_ptr<v8::BackingStore> store;
+};
+
+}  // namespace
+
+int ValueIsWasmMemoryObject(ValuePtr ptr) {
+  LOCAL_VALUE(ptr);
+  return value->IsWasmMemoryObject() ? 1 : 0;
+}
+
+// The wire form of a shared WebAssembly.Memory and its buffer's store; null
+// (and nothing allocated) when the value is not a Memory or its buffer is not
+// shared. *data is malloc'd and is the caller's to free().
+BackingStorePtr WasmMemorySerialize(ValuePtr ptr, char** data, size_t* length) {
+  *data = nullptr;
+  *length = 0;
+  LOCAL_VALUE(ptr);
+  if (!value->IsWasmMemoryObject()) {
+    return nullptr;
+  }
+  WasmMemorySerializerDelegate delegate(iso);
+  ValueSerializer serializer(iso, &delegate);
+  serializer.WriteHeader();
+  if (!serializer.WriteValue(local_ctx, value).FromMaybe(false) ||
+      !delegate.store) {
+    return nullptr;
+  }
+  std::pair<uint8_t*, size_t> wire = serializer.Release();
+  char* copy = static_cast<char*>(malloc(wire.second > 0 ? wire.second : 1));
+  if (wire.second > 0) {
+    std::memcpy(copy, wire.first, wire.second);
+  }
+  free(wire.first);
+  *data = copy;
+  *length = wire.second;
+  return new v8BackingStore(std::move(delegate.store));
+}
+
+// A WebAssembly.Memory of ctx's realm from WasmMemorySerialize's wire form,
+// its buffer a SharedArrayBuffer over store. null when the bytes do not make
+// one.
+ValuePtr WasmMemoryDeserialize(ContextPtr ctx, const char* data, size_t length,
+                               BackingStorePtr store) {
+  LOCAL_CONTEXT(ctx);
+  if (store == nullptr) {
+    return nullptr;
+  }
+  WasmMemoryDeserializerDelegate delegate(store->backing_store);
+  ValueDeserializer deserializer(
+      iso, reinterpret_cast<const uint8_t*>(data), length, &delegate);
+  if (!deserializer.ReadHeader(local_ctx).FromMaybe(false)) {
+    return nullptr;
+  }
+  Local<Value> result;
+  if (!deserializer.ReadValue(local_ctx).ToLocal(&result) ||
+      !result->IsWasmMemoryObject()) {
+    return nullptr;
+  }
+  m_value* val = new m_value;
+  val->id = 0;
+  val->iso = iso;
+  val->ctx = ctx;
+  val->ptr = Global<Value>(iso, result);
+  return tracked_value(ctx, val);
+}
+
 /********** Weak handles **********/
 
 // A weak m_value: V8 may collect the object once nothing in JS reaches it,

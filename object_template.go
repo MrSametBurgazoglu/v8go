@@ -128,6 +128,25 @@ func (o *ObjectTemplate) SetCrossOriginHandler() {
 	runtime.KeepAlive(o)
 }
 
+// SetCrossOriginHandlerByToken is SetCrossOriginHandler for an ordinary
+// object that belongs to one context and is reached from others, as HTML's
+// Location is: the access check lets through the instance's creation context
+// and every context sharing its security token -- V8's own rule for a global
+// proxy -- and hands every other context's access to that context's
+// cross-origin hook (Context.SetCrossOriginHook). The answer follows the
+// tokens as they change (document.domain), so one object serves readers on
+// both sides of the fence.
+//
+// Every property access on such an instance runs the check, which keeps it
+// off V8's inline caches: put it on objects whose reads are not hot.
+func (o *ObjectTemplate) SetCrossOriginHandlerByToken() {
+	if !o.mutate("SetCrossOriginHandlerByToken", nil) {
+		return
+	}
+	C.ObjectTemplateSetCrossOriginHandlerByToken(o.ptr)
+	runtime.KeepAlive(o)
+}
+
 // SetCodeLike makes instances of this template "code-like": eval and the
 // Function constructor offer such an object to the code-generation check
 // (Isolate.SetCodeGenerationCheck) with isCodeLike true, instead of returning

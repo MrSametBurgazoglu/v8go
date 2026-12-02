@@ -3314,6 +3314,28 @@ bool denyCrossOriginAccess(Local<Context>, Local<Object>, Local<Value>) {
   return false;
 }
 
+// tokenCrossOriginAccess is V8's own rule for a global proxy, for an ordinary
+// object: the accessing context may touch it when it is the object's creation
+// context or carries the same security token. See
+// ObjectTemplateSetCrossOriginHandlerByToken.
+bool tokenCrossOriginAccess(Local<Context> accessing,
+                            Local<Object> accessed,
+                            Local<Value>) {
+  if (accessing.IsEmpty()) {
+    return false;
+  }
+  Isolate* iso = Isolate::GetCurrent();
+  Local<Context> creation;
+  if (!accessed->GetCreationContext(iso).ToLocal(&creation)) {
+    return false;
+  }
+  if (creation == accessing) {
+    return true;
+  }
+  return creation->GetSecurityToken()->StrictEquals(
+      accessing->GetSecurityToken());
+}
+
 // crossOriginCall runs the accessing context's hook. It answers false when
 // there is no hook, and otherwise true with *result empty when the hook threw.
 bool crossOriginCall(Isolate* iso,
@@ -3529,9 +3551,9 @@ Intercepted xoIndexedDeleter(uint32_t index,
 
 }  // namespace
 
-void ObjectTemplateSetCrossOriginHandler(TemplatePtr ptr) {
-  LOCAL_TEMPLATE(ptr);
-  Local<ObjectTemplate> obj_tmpl = tmpl.As<ObjectTemplate>();
+static void setCrossOriginHandler(Isolate* iso,
+                                  Local<ObjectTemplate> obj_tmpl,
+                                  AccessCheckCallback check) {
   NamedPropertyHandlerConfiguration named(xoNamedGetter, xoNamedSetter,
                                           xoNamedQuery, xoNamedDeleter, xoKeys);
   named.definer = xoNamedDefiner;
@@ -3542,11 +3564,23 @@ void ObjectTemplateSetCrossOriginHandler(TemplatePtr ptr) {
       nullptr);
   indexed.definer = xoIndexedDefiner;
   indexed.descriptor = xoIndexedDescriptor;
-  obj_tmpl->SetAccessCheckCallbackAndHandler(denyCrossOriginAccess, named,
-                                             indexed);
+  obj_tmpl->SetAccessCheckCallbackAndHandler(check, named, indexed);
   // What a refused access has no interceptor for is the accessing context's
   // hook's to throw, too (ContextUse installs it per thread).
   iso->SetFailedAccessCheckCallbackFunction(xoFailedAccessCheck);
+}
+
+void ObjectTemplateSetCrossOriginHandler(TemplatePtr ptr) {
+  LOCAL_TEMPLATE(ptr);
+  setCrossOriginHandler(iso, tmpl.As<ObjectTemplate>(), denyCrossOriginAccess);
+}
+
+// ObjectTemplateSetCrossOriginHandlerByToken: as above, but an instance lets
+// through every context its own creation context shares a security token
+// with, and only the others reach the accessing context's hook.
+void ObjectTemplateSetCrossOriginHandlerByToken(TemplatePtr ptr) {
+  LOCAL_TEMPLATE(ptr);
+  setCrossOriginHandler(iso, tmpl.As<ObjectTemplate>(), tokenCrossOriginAccess);
 }
 
 /********** Context **********/
@@ -5978,6 +6012,9 @@ static intptr_t* snapshotExternalReferences() {
       reinterpret_cast<intptr_t>(MintPrivateSymbol),
       reinterpret_cast<intptr_t>(importMetaResolve),
       reinterpret_cast<intptr_t>(CallAsFunctionTemplateCallback),
+      // ObjectTemplateSetCrossOriginHandlerByToken's access check; last, so
+      // the indices of the entries above stay what older blobs recorded.
+      reinterpret_cast<intptr_t>(tokenCrossOriginAccess),
       0};
   return refs;
 }

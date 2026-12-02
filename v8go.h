@@ -637,6 +637,11 @@ extern void ObjectTemplateSetImmutableProto(TemplatePtr ptr);
 // (ContextSetCrossOriginHook) instead of refusing it. See
 // ObjectTemplate.SetCrossOriginHandler.
 extern void ObjectTemplateSetCrossOriginHandler(TemplatePtr ptr);
+// ObjectTemplateSetCrossOriginHandlerByToken is the same handler with V8's
+// global-proxy access rule for an ordinary object: a context sharing the
+// security token of the instance's creation context is let through. See
+// ObjectTemplate.SetCrossOriginHandlerByToken.
+extern void ObjectTemplateSetCrossOriginHandlerByToken(TemplatePtr ptr);
 extern void ContextSetCrossOriginHook(ContextPtr ctx_ptr, ValuePtr fn_ptr);
 
 extern ValuePtr NewValueNull(IsolatePtr iso_ptr);

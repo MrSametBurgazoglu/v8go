@@ -91,9 +91,32 @@ const int ScriptCompilerNoCompileOptions = ScriptCompiler::kNoCompileOptions;
 const int ScriptCompilerConsumeCodeCache = ScriptCompiler::kConsumeCodeCache;
 const int ScriptCompilerEagerCompile = ScriptCompiler::kEagerCompile;
 
+// ValueList is the values tracked against a context, so that closing it can
+// free those still outstanding: an intrusive list through the values
+// themselves. It was a std::unordered_map keyed by id, which nothing looked a
+// value up in -- tracking only inserted, erased and iterated -- and which cost
+// a hash, a node allocation and its free per value, every value a binding
+// minted. On a YouTube watch page scrolled while it played, ValueRelease was
+// 8% of the loop thread.
+struct ValueList {
+  m_value* head = nullptr;
+  int count = 0;
+  int size() const { return count; }
+  inline void add(m_value* val);
+  inline void remove(m_value* val);
+  struct iterator {
+    m_value* at;
+    m_value* operator*() const { return at; }
+    inline iterator& operator++();
+    bool operator!=(const iterator& o) const { return at != o.at; }
+  };
+  iterator begin() const { return iterator{head}; }
+  iterator end() const { return iterator{nullptr}; }
+};
+
 struct m_ctx {
   Isolate* iso;
-  std::unordered_map<long, m_value*> vals;
+  ValueList vals;
   std::vector<m_unboundScript*> unboundScripts;
   // In-memory registry of ES module source keyed by the specifier string that
   // JS passes to import(). Consulted by the dynamic-import host hook.
@@ -184,17 +207,54 @@ struct m_value {
   // weakened marks a handle ContextWeakenValues made weak, for
   // ContextStrengthenValues to take back.
   bool weakened = false;
+  // prev and next link the value into its context's ValueList while it is
+  // tracked (id != 0).
+  m_value* prev = nullptr;
+  m_value* next = nullptr;
 };
+
+inline void ValueList::add(m_value* val) {
+  count++;
+  val->prev = nullptr;
+  val->next = head;
+  if (head != nullptr) {
+    head->prev = val;
+  }
+  head = val;
+}
+
+inline void ValueList::remove(m_value* val) {
+  if (val->prev == nullptr && head != val) {
+    return;  // not in this list
+  }
+  count--;
+  if (val->prev != nullptr) {
+    val->prev->next = val->next;
+  } else if (head == val) {
+    head = val->next;
+  }
+  if (val->next != nullptr) {
+    val->next->prev = val->prev;
+  }
+  val->prev = val->next = nullptr;
+}
+
+inline ValueList::iterator& ValueList::iterator::operator++() {
+  at = at->next;
+  return *this;
+}
 
 // contextDelete deletes a context's struct, and any value tracked in it after
 // ContextFree emptied it (a deferred free's callers may still mint some).
 static void contextDelete(m_ctx* ctx) {
-  for (auto it = ctx->vals.begin(); it != ctx->vals.end(); ++it) {
-    auto value = it->second;
+  for (m_value* value = ctx->vals.head; value != nullptr;) {
+    m_value* next = value->next;
     value->ptr.Reset();
     delete value;
+    value = next;
   }
-  ctx->vals.clear();
+  ctx->vals.head = nullptr;
+  ctx->vals.count = 0;
   delete ctx;
 }
 
@@ -284,7 +344,7 @@ m_value* tracked_value(m_ctx* ctx, m_value* val) {
   // values associated with the context;
   if (val->id == 0) {
     val->id = ++ctx->nextValId;
-    ctx->vals[val->id] = val;
+    ctx->vals.add(val);
   }
 
   return val;
@@ -2051,7 +2111,7 @@ static void functionCallback(const FunctionCallbackInfo<Value>& info,
     }
     if (mintedByThisCall && !aliasesThisOrArg) {
       if (val->id != 0 && val->ctx != nullptr) {
-        val->ctx->vals.erase(val->id);
+        val->ctx->vals.remove(val);
       }
       val->ptr.Reset();
       delete val;
@@ -2355,7 +2415,7 @@ static void FastFunctionTemplateCallback(
         m_value* val = ret.value;
         rv.Set(val->ptr.Get(iso));
         if (val->id != 0 && val->ctx != nullptr) {
-          val->ctx->vals.erase(val->id);
+          val->ctx->vals.remove(val);
         }
         val->ptr.Reset();
         delete val;
@@ -2477,7 +2537,7 @@ static void weakValueReleasingCallback(const WeakCallbackInfo<m_value>& info) {
   val->ptr.Reset();
   goWeakCallback(static_cast<void*>(val));
   if (val->id != 0 && val->ctx != nullptr) {
-    val->ctx->vals.erase(val->id);
+    val->ctx->vals.remove(val);
   }
   delete val;
 }
@@ -2492,7 +2552,7 @@ static void weakTokenCallback(const WeakCallbackInfo<m_value>& info) {
   int64_t token = val->weak_token;
   val->ptr.Reset();
   if (val->id != 0 && val->ctx != nullptr) {
-    val->ctx->vals.erase(val->id);
+    val->ctx->vals.remove(val);
   }
   delete val;
   goWeakTokenCallback(token);
@@ -2550,8 +2610,7 @@ int ContextStrongObjectCount(ContextPtr ctx) {
   Isolate::Scope isolate_scope(iso);
   HandleScope handle_scope(iso);
   int n = 0;
-  for (auto& entry : ctx->vals) {
-    m_value* val = entry.second;
+  for (m_value* val : ctx->vals) {
     if (val == nullptr || val->ptr.IsEmpty() || val->ptr.IsWeak()) {
       continue;
     }
@@ -2583,8 +2642,7 @@ void ContextWeakenValues(ContextPtr ctx) {
   Locker locker(iso);
   Isolate::Scope isolate_scope(iso);
   HandleScope handle_scope(iso);
-  for (auto& entry : ctx->vals) {
-    m_value* val = entry.second;
+  for (m_value* val : ctx->vals) {
     if (val == nullptr || val->ptr.IsEmpty() || val->ptr.IsWeak()) {
       continue;
     }
@@ -2600,8 +2658,7 @@ void ContextStrengthenValues(ContextPtr ctx) {
   if (ctx == nullptr) {
     return;
   }
-  for (auto& entry : ctx->vals) {
-    m_value* val = entry.second;
+  for (m_value* val : ctx->vals) {
     if (val == nullptr || !val->weakened) {
       continue;
     }
@@ -3793,12 +3850,14 @@ void ContextFree(ContextPtr ctx) {
   }
   ctx->ptr.Reset();
 
-  for (auto it = ctx->vals.begin(); it != ctx->vals.end(); ++it) {
-    auto value = it->second;
+  for (m_value* value = ctx->vals.head; value != nullptr;) {
+    m_value* next = value->next;
     value->ptr.Reset();
     delete value;
+    value = next;
   }
-  ctx->vals.clear();
+  ctx->vals.head = nullptr;
+  ctx->vals.count = 0;
 
   for (m_unboundScript* us : ctx->unboundScripts) {
     us->ptr.Reset();
@@ -4073,7 +4132,9 @@ void ValueRelease(ValuePtr ptr) {
     return;
   }
 
-  ptr->ctx->vals.erase(ptr->id);
+  if (ptr->id != 0 && ptr->ctx != nullptr) {
+    ptr->ctx->vals.remove(ptr);
+  }
   ptr->ptr.Reset();
   delete ptr;
 }

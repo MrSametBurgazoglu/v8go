@@ -138,7 +138,12 @@ struct m_ctx {
   // resolver answered with (ContextResumeDynamicImport).
   std::unordered_map<long long, Global<Promise::Resolver>> pendingImports;
   Persistent<Context> ptr;
-  long nextValId;
+  // nextValId numbers the values tracked here; 0 means untracked, so the
+  // first id must be 1. It was left uninitialised: a context whose struct
+  // landed on memory holding -1 gave its first value id 0, which
+  // ValueRelease then freed without unlinking it, and ContextFree reset the
+  // freed handle (V8 "Check failed: node->IsInUse()").
+  long nextValId = 0;
   // use_depth counts the C frames on the stack that are working in this
   // context: an entry (LOCAL_CONTEXT, LOCAL_VALUE and the explicit scopes that
   // take a ContextPtr) or a Go callback dispatched for a function or

@@ -22,3 +22,6 @@ deps/*_*/v8_monolith.lib
 deps/*_*/libv8.a.prev
 # The archive hash deps/rebuild-libv8.sh writes for the build cache.
 deps/*_*/libv8_stamp.go
+
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/

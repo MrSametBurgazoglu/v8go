@@ -113,6 +113,7 @@ def cmd(args):
 PATCHED_PATHS = [
     # files inside v8/... that apply_local_patches() may modify
     ("v8", "build", "config", "compiler", "BUILD.gn"),
+    ("v8", "src", "snapshot", "serializer-deserializer.cc"),
 ]
 
 def revert_local_patches():
@@ -147,6 +148,33 @@ def apply_local_patches():
                 '# v8go: CREL disabled, see deps/build.py apply_local_patches()')
             with open(path, "w") as f:
                 f.write(src)
+
+def apply_source_patches():
+    """Patch V8 sources the archive's code depends on.
+
+    Called AFTER the cache-hit mtime stamping in main(), and writing only a
+    file whose text changes, so a newly patched file is newer than its object
+    and ninja recompiles it. Idempotent.
+    """
+    # The sandbox's snapshot serializer cannot take a trusted object that is
+    # pending: an indirect pointer to it (a JSRegExp's data, a function's
+    # code) CHECK-fails with "!serializer_->SerializePendingObject(
+    # *slot_value)". An object is pending when the serializer DEFERS it, which
+    # it does past a recursion depth of 32; Gezgin's startup snapshot is deep
+    # enough to defer an IrRegExpData that a JSRegExp later points at. Trusted
+    # objects are therefore never deferred, as the other kinds listed in
+    # CanBeDeferred already are not.
+    path = os.path.join(v8_path, "src", "snapshot",
+                        "serializer-deserializer.cc")
+    with open(path, "r") as f:
+        src = f.read()
+    marker = "  return !IsInternalizedString(o) &&\n"
+    patched = ("  // v8go: trusted objects are not deferred, see deps/build.py.\n"
+               "  return !IsInternalizedString(o) && !IsTrustedObject(o) &&\n")
+    if marker in src and patched not in src:
+        src = src.replace(marker, patched)
+        with open(path, "w") as f:
+            f.write(src)
 
 def os_arch():
     u = platform.uname()
@@ -200,6 +228,8 @@ def main():
                 except OSError:
                     pass
         print(f"Stamped {count} files", flush=True)
+
+    apply_source_patches()
 
     # On Windows depot_tools ships gn/ninja as .bat wrappers that shell out
     # to the cipd-installed binaries; on Linux/macOS it ships posix shell

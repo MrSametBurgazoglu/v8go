@@ -400,14 +400,22 @@ func fnvInt(h uint64, n int) uint64 {
 // wantSite (a recording keeps it; a replay formats it only to report a
 // divergence).
 func siteKey(kind byte, detail string, wantSite bool) (uint64, string) {
-	var pcs [32]uintptr
-	n := runtime.Callers(3, pcs[:])
-	h := uint64(fnvOffset)
-	h ^= uint64(kind)
-	h *= fnvPrime
 	siteRoots.RLock()
 	roots := siteRoots.names
 	siteRoots.RUnlock()
+	// A root is a few frames out, and the stack below it -- the event
+	// dispatch and cgo frames that started the replay -- can be dozens deep:
+	// unwinding all of it for every template was most of a frame's replay.
+	// The short unwind answers whenever it holds a root, and the walk below
+	// stops there; without one the whole stack is taken, as always.
+	var pcs [32]uintptr
+	n := runtime.Callers(3, pcs[:shortUnwind])
+	if n == shortUnwind && len(roots) > 0 && !rootReached(pcs[:n], roots) {
+		n = runtime.Callers(3, pcs[:])
+	}
+	h := uint64(fnvOffset)
+	h ^= uint64(kind)
+	h *= fnvPrime
 	site := ""
 	var deep strings.Builder
 	frames := 0
@@ -450,6 +458,9 @@ walk:
 	}
 	return h, site
 }
+
+// shortUnwind is how many frames siteKey unwinds before it looks for a root.
+const shortUnwind = 12
 
 func rootReached(pcs []uintptr, roots map[string]bool) bool {
 	if len(roots) == 0 {

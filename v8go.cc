@@ -5480,6 +5480,14 @@ void FunctionSetName(ValuePtr ptr, const char* name, int len) {
 
 /********** v8::V8 **********/
 
+int SandboxEnabled() {
+#ifdef V8_ENABLE_SANDBOX
+  return 1;
+#else
+  return 0;
+#endif
+}
+
 int SandboxState() {
 #ifdef V8_ENABLE_SANDBOX
   return V8::IsSandboxConfiguredSecurely() ? 1 : 0;

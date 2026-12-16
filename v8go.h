@@ -791,6 +791,9 @@ const char* Version();
 // sandbox V8 reserved in full, 0 for the insecure fallback it takes when the
 // reservation fails.
 int SandboxState();
+// SandboxEnabled is 1 for an archive built with the sandbox; it needs no
+// initialized V8, which SandboxState does.
+int SandboxEnabled();
 extern void SetFlags(const char* flags);
 extern int IsolatePumpMessageLoop(IsolatePtr iso);
 extern int IsolateEnteredOrMicrotaskContextRef(IsolatePtr iso);

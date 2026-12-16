@@ -24,10 +24,14 @@ func Version() string {
 // SandboxSecure whether the sandbox got its full address-space reservation.
 // A sandbox V8 that could not reserve it runs in a fallback with no security
 // value (V8::IsSandboxConfiguredSecurely), which only this says.
-func SandboxEnabled() bool { return C.SandboxState() >= 0 }
+func SandboxEnabled() bool { return C.SandboxEnabled() != 0 }
 
-// SandboxSecure: see SandboxEnabled.
-func SandboxSecure() bool { return C.SandboxState() == 1 }
+// SandboxSecure: see SandboxEnabled. It initializes V8, so the flags a
+// process sets (SetFlags) are to be set before it is called.
+func SandboxSecure() bool {
+	initializeIfNecessary()
+	return C.SandboxState() == 1
+}
 
 // SetFlags sets flags for V8. For possible flags: https://github.com/v8/v8/blob/master/src/flags/flag-definitions.h
 // Flags are expected to be prefixed with `--`, for example: `--harmony`.

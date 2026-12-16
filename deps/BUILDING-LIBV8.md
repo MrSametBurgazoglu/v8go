@@ -56,15 +56,39 @@ objects are reused, so a second run after a failure takes minutes.
 2. Local patches (`apply_local_patches`): CREL relocations are stripped from
    `build/config/compiler/BUILD.gn`, because the GNU ld that cgo uses cannot
    read them.
-3. `gn gen` with the args in `gn_args`: monolithic, no sandbox, ICU built in,
-   custom libc++ on Linux, and `v8_enable_temporal_support` from
-   `--temporal`/`--no-temporal`.
+3. `gn gen` with the args in `gn_args`: monolithic, the V8 sandbox on
+   (`--no-sandbox` turns it off), ICU built in, custom libc++ on Linux, and
+   `v8_enable_temporal_support` from `--temporal`/`--no-temporal`.
 4. `ninja v8_monolith` plus libc++/libc++abi, then one archive,
    `<os>_<arch>/libv8.a`, holding the monolith, libc++, libc++abi and **V8's
    Rust code**: the crate rlibs under `obj/` (temporal_capi, temporal_rs, the
    ICU4X crates, Chromium's allocator shims) and the Rust standard library the
    build compiled in `local_rustc_sysroot`. With Temporal on, the archive is
    about 280 MB instead of about 140 MB.
+
+## The V8 sandbox
+
+Since 2026-12-16 the archive is built with `v8_enable_sandbox=true`, as
+Chromium's is. V8's heap and every ArrayBuffer backing store then live in one
+reserved region of address space, and pointers out of it go through tables,
+so a memory-corruption bug in V8 is held inside that region rather than handed
+the whole tab process. Three things follow from it:
+
+- **The bindings must say so.** `cgo_sandbox.go` adds `-DV8_ENABLE_SANDBOX`
+  to the cgo flags. A binding compiled without it against a sandbox archive
+  (or the reverse) stops at `V8::Initialize` with "Embedder-vs-V8 build
+  configuration mismatch". For an archive built with `--no-sandbox`, build
+  with the `v8nosandbox` tag.
+- **ArrayBuffer memory comes from V8.** `BoundedArrayBufferAllocator` keeps
+  its ceiling but takes its memory from `ArrayBuffer::Allocator::
+  NewDefaultAllocator()`, the only allocator that knows where the sandbox is.
+- **The caches change key.** The archive's embedder string is `-v8go-sbx`, so
+  `v8.Version()` differs, and the engine's snapshot and code caches, keyed on
+  it, are rebuilt rather than read across the change.
+
+`TestSandboxIsOnAndHoldsArrayBuffers` checks the archive has the sandbox and
+that V8 got its full reservation (`v8.SandboxSecure()`): when it cannot, V8
+runs a fallback sandbox with no security value and says so nowhere else.
 
 ## Pitfalls already hit
 

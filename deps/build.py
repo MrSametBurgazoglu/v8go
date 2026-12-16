@@ -23,11 +23,20 @@ parser.add_argument('--arch',
 # from the temporal_rs Rust crate with the Rust toolchain its DEPS downloads,
 # so nothing extra needs installing; --no-temporal builds without it.
 parser.add_argument('--no-temporal', dest='temporal', action='store_false')
+# The V8 sandbox (on, as in Chromium): V8's heap and every ArrayBuffer backing
+# store live in one reserved region, and heap pointers out of it go through
+# tables, so a memory-corruption bug in V8 stays inside that region instead of
+# reaching the rest of the tab process. It needs pointer compression. An archive
+# built with it gets "-v8go-sbx" in V8's version string, which is what the
+# engine keys its snapshot and code caches on: caches written by an archive
+# without the sandbox are never read by one with it. --no-sandbox builds the
+# old way.
+parser.add_argument('--no-sandbox', dest='sandbox', action='store_false')
 # Parallel compile jobs. Ninja's default (cores + 2) needs well over 4 GB;
 # under a memory cap pass a small number. See BUILDING-LIBV8.md.
 parser.add_argument('--jobs', dest='jobs', type=int,
     default=int(os.environ.get('NINJA_JOBS', '0')))
-parser.set_defaults(debug=False, clang=True, temporal=True)
+parser.set_defaults(debug=False, clang=True, temporal=True, sandbox=True)
 args = parser.parse_args()
 
 deps_path = os.path.dirname(os.path.realpath(__file__))
@@ -70,13 +79,14 @@ is_component_build=false
 v8_monolithic=true
 v8_use_external_startup_data=false
 treat_warnings_as_errors=false
-v8_embedder_string="-v8go"
+v8_embedder_string="%s"
 v8_enable_gdbjit=false
 v8_enable_i18n_support=true
 icu_use_data_file=false
 v8_enable_test_features=false
 exclude_unwind_tables=true
-v8_enable_sandbox=false
+v8_enable_sandbox=%s
+v8_enable_pointer_compression=%s
 v8_enable_temporal_support=%s
 """
 
@@ -259,9 +269,12 @@ def main():
     use_allocator_shim = 'false' if is_mac else 'true'
 
     arch = v8_arch()
+    sandbox = 'true' if args.sandbox else 'false'
+    embedder = '-v8go-sbx' if args.sandbox else '-v8go'
     gnargs = gn_args % (is_debug, is_clang, arch, arch, target_os(),
                         use_custom_libcxx, use_allocator_shim,
                         use_sysroot, symbol_level, strip_debug_info,
+                        embedder, sandbox, sandbox,
                         'true' if args.temporal else 'false')
     gen_args = gnargs.replace('\n', ' ')
 

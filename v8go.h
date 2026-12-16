@@ -787,6 +787,10 @@ int FunctionScriptId(ValuePtr ptr);
 extern void FunctionSetName(ValuePtr ptr, const char* name, int len);
 
 const char* Version();
+// SandboxState is -1 for an archive built without the V8 sandbox, 1 for a
+// sandbox V8 reserved in full, 0 for the insecure fallback it takes when the
+// reservation fails.
+int SandboxState();
 extern void SetFlags(const char* flags);
 extern int IsolatePumpMessageLoop(IsolatePtr iso);
 extern int IsolateEnteredOrMicrotaskContextRef(IsolatePtr iso);

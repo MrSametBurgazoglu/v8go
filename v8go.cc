@@ -15,6 +15,7 @@
 #include <limits>
 #include <mutex>
 #include <iostream>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -50,27 +51,38 @@ ArrayBuffer::Allocator* default_allocator;
 // it is an exception rather than an abort. Allocate() still tries the real
 // allocation below the ceiling and still returns nullptr if THAT fails, so a
 // machine genuinely out of memory also throws rather than aborting.
+//
+// The memory itself comes from V8's default allocator. With the V8 sandbox on,
+// every ArrayBuffer backing store has to lie inside the sandbox's reserved
+// region, and only V8's own allocator knows where that is: calloc'd memory is
+// refused (a sandboxed V8 CHECKs that a backing store is inside it). Without
+// the sandbox the default allocator is malloc and calloc, so the delegation
+// costs nothing there.
 class BoundedArrayBufferAllocator : public ArrayBuffer::Allocator {
  public:
-  explicit BoundedArrayBufferAllocator(size_t ceiling) : ceiling_(ceiling) {}
+  explicit BoundedArrayBufferAllocator(size_t ceiling)
+      : ceiling_(ceiling), inner_(ArrayBuffer::Allocator::NewDefaultAllocator()) {
+    size_t inner_max = inner_->MaxAllocationSize();
+    if (inner_max < ceiling_) {
+      ceiling_ = inner_max;
+    }
+  }
 
   void* Allocate(size_t length) override {
     if (length > ceiling_) {
       return nullptr;
     }
-    // calloc rather than malloc+memset: the contract is zeroed memory, and a
-    // failed calloc returns nullptr, which is exactly what we want to pass on.
-    return calloc(length, 1);
+    return inner_->Allocate(length);
   }
 
   void* AllocateUninitialized(size_t length) override {
     if (length > ceiling_) {
       return nullptr;
     }
-    return malloc(length);
+    return inner_->AllocateUninitialized(length);
   }
 
-  void Free(void* data, size_t) override { free(data); }
+  void Free(void* data, size_t length) override { inner_->Free(data, length); }
 
   // Said up front, so V8 throws its RangeError for a length past the ceiling
   // without trying: a refused Allocate() first makes V8 collect garbage to
@@ -78,8 +90,13 @@ class BoundedArrayBufferAllocator : public ArrayBuffer::Allocator {
   // near-heap-limit callback -- which ends the page for asking.
   size_t MaxAllocationSize() const override { return ceiling_; }
 
+  // The sandbox's page allocator when it is on, which is what V8 expects of
+  // an allocator whose memory is inside the sandbox.
+  PageAllocator* GetPageAllocator() override { return inner_->GetPageAllocator(); }
+
  private:
   size_t ceiling_;
+  std::unique_ptr<ArrayBuffer::Allocator> inner_;
 };
 
 // One gibibyte. Chromium's own limit for a single ArrayBuffer on 64-bit is of
@@ -5462,6 +5479,14 @@ void FunctionSetName(ValuePtr ptr, const char* name, int len) {
 }
 
 /********** v8::V8 **********/
+
+int SandboxState() {
+#ifdef V8_ENABLE_SANDBOX
+  return V8::IsSandboxConfiguredSecurely() ? 1 : 0;
+#else
+  return -1;
+#endif
+}
 
 const char* Version() {
   return V8::GetVersion();

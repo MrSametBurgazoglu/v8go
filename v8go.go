@@ -20,6 +20,15 @@ func Version() string {
 	return C.GoString(C.Version())
 }
 
+// SandboxEnabled reports whether this V8 was built with its sandbox, and
+// SandboxSecure whether the sandbox got its full address-space reservation.
+// A sandbox V8 that could not reserve it runs in a fallback with no security
+// value (V8::IsSandboxConfiguredSecurely), which only this says.
+func SandboxEnabled() bool { return C.SandboxState() >= 0 }
+
+// SandboxSecure: see SandboxEnabled.
+func SandboxSecure() bool { return C.SandboxState() == 1 }
+
 // SetFlags sets flags for V8. For possible flags: https://github.com/v8/v8/blob/master/src/flags/flag-definitions.h
 // Flags are expected to be prefixed with `--`, for example: `--harmony`.
 // Flags can be reverted using the `--no` prefix equivalent, for example: `--use_strict` vs `--nouse_strict`.

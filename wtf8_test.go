@@ -51,3 +51,26 @@ func TestStringWTF8RoundTrip(t *testing.T) {
 		t.Errorf("empty string: %v %v", empty, err)
 	}
 }
+
+// ASCII goes to V8 as it is and other text through the Go loop; both read
+// back unchanged, astral included, and malformed bytes are each U+FFFD.
+func TestNewStringWTF8OfValidUTF8(t *testing.T) {
+	iso := v8.NewIsolate()
+	defer iso.Dispose()
+	for _, s := range []string{"", "ascii", "çğıöşü", "日本語", "a😀b", " "} {
+		v, err := v8.NewStringWTF8(iso, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := v.String(); got != s {
+			t.Errorf("NewStringWTF8(%q) reads %q", s, got)
+		}
+	}
+	v, err := v8.NewStringWTF8(iso, "a\xe2\x82b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := v.String(); got != "a��b" {
+		t.Errorf("malformed bytes read %q", got)
+	}
+}

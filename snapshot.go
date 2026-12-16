@@ -332,6 +332,9 @@ func callerSite() string {
 var siteRoots struct {
 	sync.RWMutex
 	names map[string]bool
+	// gen moves with every SetSnapshotSiteRoots, so a pcFrame's cached
+	// answer about the roots is known to be stale.
+	gen uint64
 }
 
 // SetSnapshotSiteRoots names the functions a recorded site's stack is taken
@@ -350,6 +353,7 @@ func SetSnapshotSiteRoots(fns ...interface{}) {
 	}
 	siteRoots.Lock()
 	siteRoots.names = names
+	siteRoots.gen++
 	siteRoots.Unlock()
 }
 
@@ -357,6 +361,40 @@ func SetSnapshotSiteRoots(fns ...interface{}) {
 // innermost first (more than one where calls were inlined).
 type pcFrame struct {
 	frames []runtime.Frame
+	// sites is each frame's "file:line", and inV8go whether it is a frame
+	// of this package: what siteKey asks of a frame on every event, made
+	// once per program counter. A replay checks thousands of events, each
+	// a dozen frames deep, and formatting and prefix-testing every frame
+	// every time was a quarter of what siteKey cost.
+	sites  []string
+	inV8go []bool
+	// roots is which frames are site roots, for the roots of one
+	// generation (siteRoots.gen).
+	roots atomic.Value // *pcRoots
+}
+
+// pcRoots is a pcFrame's frames checked against one generation of roots.
+type pcRoots struct {
+	gen  uint64
+	is   []bool
+	some bool
+}
+
+// rootsAt is which of pc's frames are among roots, generation gen: the
+// map lookup by function name made once per program counter and generation
+// rather than once per frame per event.
+func (p *pcFrame) rootsAt(roots map[string]bool, gen uint64) *pcRoots {
+	if r, _ := p.roots.Load().(*pcRoots); r != nil && r.gen == gen {
+		return r
+	}
+	r := &pcRoots{gen: gen, is: make([]bool, len(p.frames))}
+	for i, f := range p.frames {
+		if roots[f.Function] {
+			r.is[i], r.some = true, true
+		}
+	}
+	p.roots.Store(r)
+	return r
 }
 
 var pcFrames sync.Map // uintptr -> *pcFrame
@@ -370,6 +408,8 @@ func framesAt(pc uintptr) *pcFrame {
 	for {
 		f, more := it.Next()
 		out.frames = append(out.frames, f)
+		out.sites = append(out.sites, f.File+":"+strconv.Itoa(f.Line))
+		out.inV8go = append(out.inV8go, strings.HasPrefix(f.Function, "github.com/MrSametBurgazoglu/v8go."))
 		if !more {
 			break
 		}
@@ -401,7 +441,7 @@ func fnvInt(h uint64, n int) uint64 {
 // divergence).
 func siteKey(kind byte, detail string, wantSite bool) (uint64, string) {
 	siteRoots.RLock()
-	roots := siteRoots.names
+	roots, gen := siteRoots.names, siteRoots.gen
 	siteRoots.RUnlock()
 	// A root is a few frames out, and the stack below it -- the event
 	// dispatch and cgo frames that started the replay -- can be dozens deep:
@@ -410,7 +450,7 @@ func siteKey(kind byte, detail string, wantSite bool) (uint64, string) {
 	// stops there; without one the whole stack is taken, as always.
 	var pcs [32]uintptr
 	n := runtime.Callers(3, pcs[:shortUnwind])
-	if n == shortUnwind && len(roots) > 0 && !rootReached(pcs[:n], roots) {
+	if n == shortUnwind && len(roots) > 0 && !rootReached(pcs[:n], roots, gen) {
 		n = runtime.Callers(3, pcs[:])
 	}
 	h := uint64(fnvOffset)
@@ -421,19 +461,25 @@ func siteKey(kind byte, detail string, wantSite bool) (uint64, string) {
 	frames := 0
 walk:
 	for _, pc := range pcs[:n] {
-		for _, f := range framesAt(pc).frames {
-			if frames == 0 && strings.HasPrefix(f.Function, "github.com/MrSametBurgazoglu/v8go.") {
+		at := framesAt(pc)
+		var isRoot []bool
+		if len(roots) > 0 {
+			isRoot = at.rootsAt(roots, gen).is
+		}
+		for i, f := range at.frames {
+			if frames == 0 && at.inV8go[i] {
 				continue
 			}
 			frames++
 			h = fnvString(h, f.File)
 			h = fnvInt(h, f.Line)
 			if frames == 1 {
-				site = fmt.Sprintf("%s:%d", f.File, f.Line)
+				site = at.sites[i]
 			} else if wantSite {
-				fmt.Fprintf(&deep, " < %s:%d", f.File, f.Line)
+				deep.WriteString(" < ")
+				deep.WriteString(at.sites[i])
 			}
-			if len(roots) == 0 || roots[f.Function] {
+			if len(roots) == 0 || isRoot[i] {
 				break walk
 			}
 			if frames == 32 {
@@ -441,7 +487,7 @@ walk:
 			}
 		}
 	}
-	if frames > 1 && !rootReached(pcs[:n], roots) {
+	if frames > 1 && !rootReached(pcs[:n], roots, gen) {
 		// No root on the stack: the innermost frame alone, as without roots.
 		h = uint64(fnvOffset)
 		h ^= uint64(kind)
@@ -462,15 +508,13 @@ walk:
 // shortUnwind is how many frames siteKey unwinds before it looks for a root.
 const shortUnwind = 12
 
-func rootReached(pcs []uintptr, roots map[string]bool) bool {
+func rootReached(pcs []uintptr, roots map[string]bool, gen uint64) bool {
 	if len(roots) == 0 {
 		return false
 	}
 	for _, pc := range pcs {
-		for _, f := range framesAt(pc).frames {
-			if roots[f.Function] {
-				return true
-			}
+		if framesAt(pc).rootsAt(roots, gen).some {
+			return true
 		}
 	}
 	return false

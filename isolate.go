@@ -29,6 +29,11 @@ type Isolate struct {
 	// fastCbs holds the fast templates' callbacks, numbered from the same
 	// sequence as cbs so a reference names exactly one of the two.
 	fastCbs map[int]FastCallback
+	// cbDir is the same callbacks by reference, for the read every call
+	// from V8 makes: pages of slots under a directory, read without the
+	// lock (callbackSlot). The maps stay what is registered; this is how it
+	// is found.
+	cbDir unsafe.Pointer // *cbDirectory, read and written atomically
 	// fastInfos is the stack goFastCallback takes its FastCallbackInfo
 	// from, fastDepth how much of it the calls in progress hold.
 	fastInfos []*FastCallbackInfo
@@ -540,14 +545,16 @@ func (i *Isolate) registerFastCallback(cb FastCallback) int {
 		i.fastCbs = map[int]FastCallback{}
 	}
 	i.fastCbs[ref] = cb
+	i.publishCallback(ref, &cbSlot{fast: cb})
 	i.cbMutex.Unlock()
 	return ref
 }
 
 func (i *Isolate) getFastCallback(ref int) FastCallback {
-	i.cbMutex.RLock()
-	defer i.cbMutex.RUnlock()
-	return i.fastCbs[ref]
+	if s := i.callbackSlot(ref); s != nil {
+		return s.fast
+	}
+	return nil
 }
 
 func (i *Isolate) registerCallback(cb FunctionCallback) int {
@@ -555,8 +562,108 @@ func (i *Isolate) registerCallback(cb FunctionCallback) int {
 	i.cbSeq++
 	ref := i.cbSeq
 	i.cbs[ref] = cb
+	i.publishCallback(ref, &cbSlot{fn: cb})
 	i.cbMutex.Unlock()
 	return ref
+}
+
+// A callback reference is looked up on every call V8 makes into Go: twice
+// in a fast call's case, with the context's. Behind a sync.RWMutex and a map
+// that was 23 ms of a 4076 ms Speedometer 3.1 iteration (getFastCallback
+// 16.6, getCallback 6.0), on a path with nothing to wait for: a reference is
+// handed out once, read ever after, and withdrawn when its template is
+// released.
+//
+// References are one sequence per isolate, so they are held as pages of
+// cbChunkSize slots under a directory. A slot and a directory entry are
+// pointers read and written atomically (unsafe.Pointer: the module is held
+// to a language version without atomic.Pointer): a read is three loads and
+// takes no lock. Writers are
+// serialised by cbMutex. The directory is replaced, not grown in place, so
+// a reader's copy stays whole; a page that holds nothing any more is let go
+// of, so an isolate that makes templates per document does not keep a page
+// for every 256 it ever made.
+const (
+	cbChunkBits = 8
+	cbChunkSize = 1 << cbChunkBits
+	cbChunkMask = cbChunkSize - 1
+)
+
+// cbSlot is one registered callback: fn or fast, never both.
+type cbSlot struct {
+	fn   FunctionCallback
+	fast FastCallback
+}
+
+type cbChunk struct {
+	slots [cbChunkSize]unsafe.Pointer // *cbSlot
+	// live is how many slots are set. Guarded by cbMutex.
+	live int
+}
+
+type cbDirectory []unsafe.Pointer // *cbChunk
+
+// publishCallback files slot under ref, or withdraws ref when slot is nil.
+// cbMutex is held.
+func (i *Isolate) publishCallback(ref int, slot *cbSlot) {
+	if ref < 0 {
+		return
+	}
+	var dir cbDirectory
+	if p := (*cbDirectory)(atomic.LoadPointer(&i.cbDir)); p != nil {
+		dir = *p
+	}
+	c := ref >> cbChunkBits
+	if c >= len(dir) {
+		if slot == nil {
+			return
+		}
+		size := 2 * len(dir)
+		if size < c+1 {
+			size = c + 1
+		}
+		grown := make(cbDirectory, size)
+		for k := range dir {
+			grown[k] = atomic.LoadPointer(&dir[k])
+		}
+		atomic.StorePointer(&i.cbDir, unsafe.Pointer(&grown))
+		dir = grown
+	}
+	chunk := (*cbChunk)(atomic.LoadPointer(&dir[c]))
+	if chunk == nil {
+		if slot == nil {
+			return
+		}
+		chunk = new(cbChunk)
+		atomic.StorePointer(&dir[c], unsafe.Pointer(chunk))
+	}
+	was := atomic.SwapPointer(&chunk.slots[ref&cbChunkMask], unsafe.Pointer(slot))
+	switch {
+	case was == nil && slot != nil:
+		chunk.live++
+	case was != nil && slot == nil:
+		chunk.live--
+		if chunk.live == 0 {
+			atomic.StorePointer(&dir[c], nil)
+		}
+	}
+}
+
+// callbackSlot is the callback registered under ref, or nil.
+func (i *Isolate) callbackSlot(ref int) *cbSlot {
+	p := (*cbDirectory)(atomic.LoadPointer(&i.cbDir))
+	if p == nil || ref < 0 {
+		return nil
+	}
+	c := ref >> cbChunkBits
+	if c >= len(*p) {
+		return nil
+	}
+	chunk := (*cbChunk)(atomic.LoadPointer(&(*p)[c]))
+	if chunk == nil {
+		return nil
+	}
+	return (*cbSlot)(atomic.LoadPointer(&chunk.slots[ref&cbChunkMask]))
 }
 
 // CallbackCount is how many Go callbacks this isolate holds on behalf of the
@@ -575,13 +682,15 @@ func (i *Isolate) unregisterCallback(ref int) {
 	i.cbMutex.Lock()
 	delete(i.cbs, ref)
 	delete(i.fastCbs, ref)
+	i.publishCallback(ref, nil)
 	i.cbMutex.Unlock()
 }
 
 func (i *Isolate) getCallback(ref int) FunctionCallback {
-	i.cbMutex.RLock()
-	defer i.cbMutex.RUnlock()
-	return i.cbs[ref]
+	if s := i.callbackSlot(ref); s != nil {
+		return s.fn
+	}
+	return nil
 }
 
 // PumpMessageLoop runs one foreground task V8's platform holds for this

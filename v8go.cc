@@ -2521,6 +2521,42 @@ RtnValue ObjectTemplateNewWrapper(TemplatePtr ptr,
   return rtn;
 }
 
+RtnValue ObjectCloneWrapper(ValuePtr stamp,
+                            ContextPtr ctx,
+                            int32_t field,
+                            int64_t weak_token) {
+  Isolate* iso = ctx->iso;
+  Locker locker(iso);
+  Isolate::Scope isolate_scope(iso);
+  HandleScope handle_scope(iso);
+  ContextUse ctx_use(ctx);
+
+  RtnValue rtn = {};
+  Local<Value> from = stamp->ptr.Get(iso);
+  if (from.IsEmpty() || !from->IsObject()) {
+    return rtn;
+  }
+  // A copy of the object's body under the same hidden class: no template
+  // instantiation and no prototype transition to find, which is most of
+  // what a wrapper cost.
+  Local<Object> obj = from.As<Object>()->Clone(iso);
+  if (obj->InternalFieldCount() > 0) {
+    obj->SetInternalField(0, Integer::New(iso, field));
+  }
+
+  m_value* val = new m_value;
+  val->id = 0;
+  val->iso = iso;
+  val->ctx = ctx;
+  val->ptr = Global<Value>(iso, obj);
+  rtn.value = tracked_value(ctx, val);
+  if (weak_token != 0) {
+    val->weak_token = weak_token;
+    val->ptr.SetWeak(val, weakTokenCallback, WeakCallbackType::kParameter);
+  }
+  return rtn;
+}
+
 RtnValue NewArrayOfValues(ContextPtr ctx, int n, ValuePtr* vals) {
   Isolate* iso = ctx->iso;
   Locker locker(iso);

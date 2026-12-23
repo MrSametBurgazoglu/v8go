@@ -483,6 +483,17 @@ extern RtnValue ObjectTemplateNewWrapper(TemplatePtr ptr,
                                          ValuePtr* vals,
                                          int64_t weak_token);
 
+// ObjectCloneWrapper makes a wrapper as a shallow copy of stamp, an object
+// ObjectTemplateNewWrapper made in ctx: the copy has the stamp's hidden
+// class, and so its template, its prototype and its interceptors, without
+// instantiating the template or setting a prototype again. Internal field 0
+// becomes field. stamp is borrowed. A nonzero weak_token makes the handle
+// born token-weak.
+extern RtnValue ObjectCloneWrapper(ValuePtr stamp,
+                                   ContextPtr ctx_ptr,
+                                   int32_t field,
+                                   int64_t weak_token);
+
 // NewArrayOfValues builds a JS array of the given borrowed handles, holes for
 // the null ones, in one crossing.
 extern RtnValue NewArrayOfValues(ContextPtr ctx_ptr, int n, ValuePtr* vals);

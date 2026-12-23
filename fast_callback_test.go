@@ -179,6 +179,93 @@ func TestNewWrapperSetsPrototypeAndProperties(t *testing.T) {
 	}
 }
 
+// A clone of a stamp is a wrapper of the stamp's kind with a field of its
+// own: same prototype, same template (the interceptor still answers), and
+// nothing shared with the stamp or with another clone.
+func TestCloneWrapperCopiesTheStamp(t *testing.T) {
+	iso := v8.NewIsolate()
+	defer iso.Dispose()
+	ctx := v8.NewContext(iso)
+	defer ctx.Close()
+	proto := run(t, ctx, `globalThis.P = { get me() { return this } , hello() { return 'hi' } }; P`)
+	tmpl := v8.NewObjectTemplate(iso)
+	tmpl.SetInternalFieldCount(1)
+	tmpl.SetIndexedPropertyHandler(func(info *v8.FunctionCallbackInfo) *v8.Value {
+		v, _ := v8.NewValue(iso, info.This().GetInternalField(0).Int32()*100+info.Args()[0].Int32())
+		return v
+	}, 0)
+	stamp, err := tmpl.NewWrapper(ctx, 0, proto, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := stamp.CloneWrapper(ctx, 7, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := stamp.CloneWrapper(ctx, 8, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := [3]int32{stamp.GetInternalField(0).Int32(), a.GetInternalField(0).Int32(), b.GetInternalField(0).Int32()}; got != [3]int32{0, 7, 8} {
+		t.Errorf("fields %v, want 0 7 8", got)
+	}
+	g := ctx.Global()
+	_ = g.Set("a", a)
+	_ = g.Set("b", b)
+	_ = g.Set("s", stamp)
+	v := run(t, ctx, `a.x = 1; const m = new WeakMap([[a, 'a'], [b, 'b']]);
+		[a !== b, a !== s, Object.getPrototypeOf(a) === P, Object.getPrototypeOf(b) === P, a.hello(), a.me === a,
+		 b.x === undefined, Object.getOwnPropertyNames(s).length, a[3], b[4], m.get(a) + m.get(b), m.has(s)].join()`)
+	if want := "true,true,true,true,hi,true,true,0,703,804,ab,false"; v.String() != want {
+		t.Errorf("got  %s\nwant %s", v.String(), want)
+	}
+	if _, err := proto.Object().CloneWrapper(ctx, 1, 0); err != nil {
+		t.Errorf("a clone of an ordinary object: %v", err)
+	}
+}
+
+// A clone born token-weak is collected and reported as NewWeakWrapper's is.
+func TestCloneWrapperBornWeakReportsItsToken(t *testing.T) {
+	iso := v8.NewIsolate()
+	defer iso.Dispose()
+	ctx := v8.NewContext(iso)
+	defer ctx.Close()
+	var got []int64
+	v8.SetWeakTokenHandler(func(token int64) { got = append(got, token) })
+	defer v8.SetWeakTokenHandler(nil)
+	tmpl := v8.NewObjectTemplate(iso)
+	tmpl.SetInternalFieldCount(1)
+	stamp, err := tmpl.NewWrapper(ctx, 0, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, err := stamp.CloneWrapper(ctx, 1, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = ctx.Global().Set("held", held)
+	for i := int32(0); i < 50; i++ {
+		if _, err := stamp.CloneWrapper(ctx, 2+i, int64(100+i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	iso.LowMemoryNotification()
+	if len(got) != 50 {
+		t.Errorf("%d tokens reported, want the 50 nothing held: %v", len(got), got)
+	}
+	for _, token := range got {
+		if token < 100 || token >= 150 {
+			t.Errorf("token %d reported; the held wrapper's is 10", token)
+		}
+	}
+	if v := run(t, ctx, `typeof held`).String(); v != "object" {
+		t.Errorf("held is %s", v)
+	}
+	if id := stamp.GetInternalField(0).Int32(); id != 0 {
+		t.Errorf("the stamp's field is %d", id)
+	}
+}
+
 func TestTokenWeakHandlesReportTheirTokens(t *testing.T) {
 	iso := v8.NewIsolate()
 	defer iso.Dispose()

@@ -4,6 +4,7 @@ package v8go
 // #include "v8go.h"
 import "C"
 import (
+	"errors"
 	"runtime"
 	"sync/atomic"
 	"unsafe"
@@ -329,6 +330,28 @@ func (o *ObjectTemplate) newWrapper(ctx *Context, field int32, proto *Value, key
 		return nil, err
 	}
 	return &Object{val}, nil
+}
+
+// CloneWrapper makes a wrapper as a shallow copy of o: the same hidden class,
+// and so the same template, prototype and interceptors, with internal field
+// 0 set to field. It is what a second wrapper of one kind costs when the
+// first is kept as a stamp: no template to instantiate and no prototype to
+// set, which were most of NewWrapper.
+//
+// o must be an object NewWrapper made in ctx that script has never been
+// handed, so that it has no property, element or identity hash of its own
+// for the copy to carry. A nonzero token makes the handle born token-weak,
+// under NewWeakWrapper's rule for the caller.
+func (o *Object) CloneWrapper(ctx *Context, field int32, token int64) (*Object, error) {
+	rtn := C.ObjectCloneWrapper(o.ptr, ctx.ptr, C.int32_t(field), C.int64_t(token))
+	runtime.KeepAlive(o)
+	if rtn.value == nil {
+		if rtn.error.msg == nil {
+			return nil, errors.New("v8go: CloneWrapper of a value that is not an object")
+		}
+		return nil, newJSError(rtn.error)
+	}
+	return &Object{&Value{rtn.value, ctx}}, nil
 }
 
 // NewArrayOf builds a JS array of the given handles in one crossing; a nil

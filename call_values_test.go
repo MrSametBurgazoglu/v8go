@@ -324,3 +324,36 @@ func BenchmarkCallback(b *testing.B) {
 		})
 	}
 }
+
+func TestCloneFunctionCopiesTheObject(t *testing.T) {
+	ctx := v8.NewContext()
+	defer ctx.Isolate().Dispose()
+	defer ctx.Close()
+	clone, err := ctx.CloneFunction()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ctx.Global().Set("clone", clone); err != nil {
+		t.Fatal(err)
+	}
+	key := ctx.PrivateSymbol("k")
+	if err := ctx.Global().Set("key", key); err != nil {
+		t.Fatal(err)
+	}
+	out, err := ctx.RunScript(`(function () {
+		class Base { hello() { return 'hello'; } }
+		const made = Object.create(Base.prototype);
+		Object.defineProperty(made, 'own', { get() { return this[key]; }, enumerable: true, configurable: false });
+		made[key] = 1;
+		const copy = clone(made);
+		copy[key] = 2;
+		return [copy !== made, copy.own, made.own, copy.hello(), Object.keys(copy).join(),
+			copy instanceof Base, clone(3) === undefined, clone(new Proxy({}, {})) === undefined].join();
+	})()`, "clone.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := out.String(), "true,2,1,hello,own,true,true,true"; got != want {
+		t.Errorf("got %s, want %s", got, want)
+	}
+}

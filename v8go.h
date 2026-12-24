@@ -793,6 +793,7 @@ extern RtnValue ObjectGetPrivate(ValuePtr ptr, const char* name);
 extern void ObjectDeletePrivate(ValuePtr ptr, const char* name);
 extern ValuePtr ContextPrivateSymbol(ContextPtr ctx, const char* name);
 extern RtnValue ContextPrivateSymbolFunction(ContextPtr ctx);
+extern RtnValue ContextCloneFunction(ContextPtr ctx);
 extern RtnValue ObjectGetIdx(ValuePtr ptr, uint32_t idx);
 extern ValuePtr ObjectGetInternalField(ValuePtr ptr, int idx);
 int ObjectHas(ValuePtr ptr, const char* key);

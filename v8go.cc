@@ -5471,6 +5471,37 @@ RtnValue ContextPrivateSymbolFunction(ContextPtr ctx) {
   return rtn;
 }
 
+// clone(object) is a shallow copy of it under the same hidden class: what the
+// embedder's script makes once -- its own accessors and private keys and all --
+// and then again for the price of the copy.
+static void CloneObject(const FunctionCallbackInfo<Value>& info) {
+  if (info.Length() < 1 || !info[0]->IsObject() || info[0]->IsProxy()) {
+    return;
+  }
+  info.GetReturnValue().Set(info[0].As<Object>()->Clone(info.GetIsolate()));
+}
+
+// A function of this context that is CloneObject, all in C++, for the
+// embedder's own scripts.
+RtnValue ContextCloneFunction(ContextPtr ctx) {
+  LOCAL_CONTEXT(ctx);
+  RtnValue rtn = {};
+  Local<Function> fn;
+  if (!Function::New(local_ctx, CloneObject, Local<Value>(), 1,
+                     ConstructorBehavior::kThrow)
+           .ToLocal(&fn)) {
+    rtn.error = ExceptionError(try_catch, iso, local_ctx);
+    return rtn;
+  }
+  m_value* val = new m_value;
+  val->id = 0;
+  val->iso = iso;
+  val->ctx = ctx;
+  val->ptr = Global<Value>(iso, fn);
+  rtn.value = tracked_value(ctx, val);
+  return rtn;
+}
+
 RtnValue ObjectGet(ValuePtr ptr, const char* key) {
   LOCAL_OBJECT(ptr);
   RtnValue rtn = {};
@@ -6622,9 +6653,10 @@ static intptr_t* snapshotExternalReferences() {
       reinterpret_cast<intptr_t>(MintPrivateSymbol),
       reinterpret_cast<intptr_t>(importMetaResolve),
       reinterpret_cast<intptr_t>(CallAsFunctionTemplateCallback),
-      // ObjectTemplateSetCrossOriginHandlerByToken's access check; last, so
-      // the indices of the entries above stay what older blobs recorded.
+      // ObjectTemplateSetCrossOriginHandlerByToken's access check; after
+      // these, so the indices of the entries above stay what older blobs recorded.
       reinterpret_cast<intptr_t>(tokenCrossOriginAccess),
+      reinterpret_cast<intptr_t>(CloneObject),
       0};
   return refs;
 }

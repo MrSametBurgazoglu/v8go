@@ -270,6 +270,19 @@ func (c *Context) PrivateSymbolFunction() (*Function, error) {
 	return val.AsFunction()
 }
 
+// CloneFunction is a function of this context that answers a shallow copy of
+// the object it is given, under the same hidden class: own accessors and
+// private keys included, without a crossing into Go or a transition to look
+// up. It answers undefined for anything that is not an ordinary object. For
+// the embedder's own scripts; the handle is owned by the caller.
+func (c *Context) CloneFunction() (*Function, error) {
+	val, err := valueResult(c, C.ContextCloneFunction(c.ptr))
+	if err != nil {
+		return nil, err
+	}
+	return val.AsFunction()
+}
+
 // SecurityToken is the value V8 compares when script in one context reaches
 // into an object belonging to another. Contexts with tokens that are not the
 // same object cannot read each other's globals: the access check fires and the

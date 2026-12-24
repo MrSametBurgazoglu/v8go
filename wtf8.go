@@ -16,7 +16,11 @@ import (
 // A well-formed string reads exactly as String reads it. A value whose
 // conversion to a string throws reads as "".
 func (v *Value) StringWTF8() string {
-	rtn := C.ValueToWTF8String(v.ptr)
+	near, buf := v.stringRoom()
+	rtn := C.ValueToWTF8String(v.ptr, buf, C.int(len(near)))
+	if buf != nil && rtn.data == buf {
+		return string(near[:rtn.length])
+	}
 	if rtn.data == nil {
 		_ = newJSError(rtn.error) // frees what the failed conversion reported
 		return ""

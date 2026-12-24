@@ -351,7 +351,7 @@ func (o *Object) CloneWrapper(ctx *Context, field int32, token int64) (*Object, 
 		}
 		return nil, newJSError(rtn.error)
 	}
-	return &Object{&Value{rtn.value, ctx}}, nil
+	return &Object{&Value{ptr: rtn.value, ctx: ctx, note: rtn.note}}, nil
 }
 
 // NewArrayOf builds a JS array of the given handles in one crossing; a nil
@@ -460,6 +460,30 @@ func (v *Value) SetWeakToken(token int64) {
 		return
 	}
 	C.ValueSetWeakToken(v.ptr, C.int64_t(token))
+}
+
+// SetWeakTokens is SetWeakToken for several handles in one crossing, each
+// with its own token. None may be nil and no token zero.
+func SetWeakTokens(vals []*Value, tokens []int64) {
+	if len(vals) != len(tokens) {
+		panic("v8go: SetWeakTokens needs a token per value")
+	}
+	if len(vals) == 0 {
+		return
+	}
+	var near [16]C.ValuePtr
+	ptrs := near[:0]
+	if len(vals) > len(near) {
+		ptrs = make([]C.ValuePtr, 0, len(vals))
+	}
+	for i, v := range vals {
+		if v == nil || v.ptr == nil || tokens[i] == 0 {
+			panic("v8go: SetWeakTokens of no value, or with no token")
+		}
+		ptrs = append(ptrs, v.ptr)
+	}
+	C.ValuesSetWeakToken(C.int(len(ptrs)), &ptrs[0], (*C.int64_t)(unsafe.Pointer(&tokens[0])))
+	runtime.KeepAlive(vals)
 }
 
 // ClearWeakToken makes a token-weak handle strong again.

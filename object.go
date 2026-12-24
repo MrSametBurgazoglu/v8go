@@ -89,6 +89,7 @@ func (o *Object) SetInternalField(idx uint32, val interface{}) error {
 		return err
 	}
 
+	o.note = C.ValueNote{}
 	inserted := C.ObjectSetInternalField(o.ptr, C.int(idx), value.ptr)
 
 	if inserted == 0 {
@@ -171,7 +172,7 @@ func (o *Object) GetInternalField(idx uint32) *Value {
 	if rtn == nil {
 		panic(fmt.Errorf("index out of range [%v] with length %v", idx, o.InternalFieldCount()))
 	}
-	return &Value{rtn, o.ctx}
+	return &Value{ptr: rtn, ctx: o.ctx}
 
 }
 

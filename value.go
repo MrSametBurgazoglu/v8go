@@ -21,6 +21,35 @@ import (
 type Value struct {
 	ptr C.ValuePtr
 	ctx *Context
+	// note is what the C++ side said the value is when it handed it over
+	// (ValueNote): the type questions a binding asks of its arguments, and
+	// the small numbers it reads from them, are answered from it without a
+	// crossing. Zero when nothing was said. What a value is never changes; an
+	// object's internal field can, and SetInternalField forgets it.
+	note C.ValueNote
+}
+
+// is answers a type question from the note; known is false when there is
+// none.
+func (v *Value) is(kind C.uint32_t) (yes, known bool) {
+	return v.note.kind&kind != 0, v.note.kind&C.NoteKnown != 0
+}
+
+// InternalFieldInt is the value's internal field 0 when it is an object that
+// holds a 32-bit integer there, the shape an embedder keys a native object by
+// (FunctionCallbackInfo.ThisInternalField), and ok is false for anything
+// else. For a callback's argument it costs no crossing.
+func (v *Value) InternalFieldInt() (field int64, ok bool) {
+	if v == nil || v.ptr == nil {
+		return 0, false
+	}
+	if v.note.kind&C.NoteKnown == 0 {
+		v.note = C.ValueDescribe(v.ptr)
+	}
+	if v.note.kind&C.NoteField == 0 {
+		return 0, false
+	}
+	return int64(v.note.num), true
 }
 
 // Valuer is an interface that reperesents anything that extends from a Value
@@ -73,6 +102,12 @@ func NewValue(iso *Isolate, val interface{}) (*Value, error) {
 
 	switch v := val.(type) {
 	case string:
+		// The bytes are read during the call and not kept, so the Go string
+		// is passed as it is.
+		if len(v) > 0 {
+			rtn := C.NewValueString(iso.ptr, (*C.char)(*(*unsafe.Pointer)(unsafe.Pointer(&v))), C.int(len(v)))
+			return valueResult(nil, rtn)
+		}
 		cstr := C.CString(v)
 		defer C.free(unsafe.Pointer(cstr))
 		rtn := C.NewValueString(iso.ptr, cstr, C.int(len(v)))
@@ -195,6 +230,12 @@ func (v *Value) BigInt() *big.Int {
 
 // Boolean perform the equivalent of `Boolean(value)` in JS. This can never fail.
 func (v *Value) Boolean() bool {
+	switch k := v.note.kind; {
+	case k&(C.NoteUndefined|C.NoteNull) != 0:
+		return false
+	case k&(C.NoteBool|C.NoteInt32) != 0:
+		return v.note.num != 0
+	}
 	return C.ValueToBoolean(v.ptr) != 0
 }
 
@@ -212,6 +253,9 @@ func (v *Value) DetailString() string {
 // Int32 perform the equivalent of `Number(value)` in JS and convert the result to a
 // signed 32-bit integer by performing the steps in https://tc39.es/ecma262/#sec-toint32.
 func (v *Value) Int32() int32 {
+	if v.note.kind&(C.NoteBool|C.NoteInt32) != 0 {
+		return int32(v.note.num)
+	}
 	return int32(C.ValueToInt32(v.ptr))
 }
 
@@ -219,12 +263,33 @@ func (v *Value) Int32() int32 {
 // Negative values are rounded up, positive values are rounded down. NaN is converted to 0.
 // Infinite values yield undefined results.
 func (v *Value) Integer() int64 {
+	if v.note.kind&(C.NoteBool|C.NoteInt32) != 0 {
+		return int64(v.note.num)
+	}
 	return int64(C.ValueToInteger(v.ptr))
 }
 
 // Number perform the equivalent of `Number(value)` in JS.
 func (v *Value) Number() float64 {
+	if v.note.kind&(C.NoteBool|C.NoteInt32) != 0 {
+		return float64(v.note.num)
+	}
 	return float64(C.ValueToNumber(v.ptr))
+}
+
+// stringRoom is where a value's string is written when it is short, so that
+// reading it is one crossing and not a malloc and a second one to free it. It
+// is the isolate's and is read as soon as the call returns; the C++ side
+// writes to it last, after any script the conversion ran.
+func (v *Value) stringRoom() ([]byte, *C.char) {
+	if v.ctx == nil || v.ctx.iso == nil {
+		return nil, nil
+	}
+	iso := v.ctx.iso
+	if iso.stringBuf == nil {
+		iso.stringBuf = make([]byte, 1024)
+	}
+	return iso.stringBuf, (*C.char)(unsafe.Pointer(&iso.stringBuf[0]))
 }
 
 // Object perform the equivalent of Object(value) in JS.
@@ -242,7 +307,11 @@ func (v *Value) Object() *Object {
 // are returned as-is, objects will return `[object Object]` and functions will
 // print their definition.
 func (v *Value) String() string {
-	s := C.ValueToString(v.ptr)
+	near, buf := v.stringRoom()
+	s := C.ValueToString(v.ptr, buf, C.int(len(near)))
+	if buf != nil && s.data == buf {
+		return string(near[:s.length])
+	}
 	defer C.free(unsafe.Pointer(s.data))
 	return C.GoStringN(s.data, C.int(s.length))
 }
@@ -250,6 +319,9 @@ func (v *Value) String() string {
 // Uint32 perform the equivalent of `Number(value)` in JS and convert the result to an
 // unsigned 32-bit integer by performing the steps in https://tc39.es/ecma262/#sec-touint32.
 func (v *Value) Uint32() uint32 {
+	if v.note.kind&(C.NoteBool|C.NoteInt32) != 0 {
+		return uint32(v.note.num)
+	}
 	return uint32(C.ValueToUint32(v.ptr))
 }
 
@@ -271,11 +343,17 @@ func (v *Value) SameValue(other *Value) bool {
 
 // IsUndefined returns true if this value is the undefined value. See ECMA-262 4.3.10.
 func (v *Value) IsUndefined() bool {
+	if yes, known := v.is(C.NoteUndefined); known {
+		return yes
+	}
 	return C.ValueIsUndefined(v.ptr) != 0
 }
 
 // IsNull returns true if this value is the null value. See ECMA-262 4.3.11.
 func (v *Value) IsNull() bool {
+	if yes, known := v.is(C.NoteNull); known {
+		return yes
+	}
 	return C.ValueIsNull(v.ptr) != 0
 }
 
@@ -283,6 +361,9 @@ func (v *Value) IsNull() bool {
 // See ECMA-262 4.3.11. and 4.3.12
 // This is equivalent to `value == null` in JS.
 func (v *Value) IsNullOrUndefined() bool {
+	if yes, known := v.is(C.NoteNull | C.NoteUndefined); known {
+		return yes
+	}
 	return C.ValueIsNullOrUndefined(v.ptr) != 0
 }
 
@@ -309,6 +390,9 @@ func (v *Value) IsName() bool {
 // IsString returns true if this value is an instance of the String type. See ECMA-262 8.4.
 // This is equivalent to `typeof value === 'string'` in JS.
 func (v *Value) IsString() bool {
+	if yes, known := v.is(C.NoteString); known {
+		return yes
+	}
 	return C.ValueIsString(v.ptr) != 0
 }
 
@@ -321,6 +405,11 @@ func (v *Value) IsSymbol() bool {
 // IsFunction returns true if this value is a function.
 // This is equivalent to `typeof value === 'function'` in JS.
 func (v *Value) IsFunction() bool {
+	if k := v.note.kind; k&C.NoteFunction != 0 {
+		return true
+	} else if k&C.NoteKnown != 0 && k&C.NoteObject == 0 {
+		return false
+	}
 	return C.ValueIsFunction(v.ptr) != 0
 }
 
@@ -337,6 +426,9 @@ func (v *Value) CreationContextRef() int {
 
 // IsObject returns true if this value is an object.
 func (v *Value) IsObject() bool {
+	if yes, known := v.is(C.NoteObject); known {
+		return yes && v.ctx != nil
+	}
 	return v.ctx != nil && C.ValueIsObject(v.ptr) != 0
 }
 
@@ -349,12 +441,18 @@ func (v *Value) IsBigInt() bool {
 // IsBoolean returns true if this value is boolean.
 // This is equivalent to `typeof value === 'boolean'` in JS.
 func (v *Value) IsBoolean() bool {
+	if yes, known := v.is(C.NoteBool); known {
+		return yes
+	}
 	return C.ValueIsBoolean(v.ptr) != 0
 }
 
 // IsNumber returns true if this value is a number.
 // This is equivalent to `typeof value === 'number'` in JS.
 func (v *Value) IsNumber() bool {
+	if yes, known := v.is(C.NoteNumber); known {
+		return yes
+	}
 	return C.ValueIsNumber(v.ptr) != 0
 }
 
@@ -366,6 +464,9 @@ func (v *Value) IsExternal() bool {
 
 // IsInt32 returns true if this value is a 32-bit signed integer.
 func (v *Value) IsInt32() bool {
+	if yes, known := v.is(C.NoteInt32); known {
+		return yes
+	}
 	return C.ValueIsInt32(v.ptr) != 0
 }
 

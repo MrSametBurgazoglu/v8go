@@ -31,13 +31,15 @@ type Isolate struct {
 	fastCbs map[int]FastCallback
 	// cbDir is the same callbacks by reference, for the read every call
 	// from V8 makes: pages of slots under a directory, read without the
-	// lock (callbackSlot). The maps stay what is registered; this is how it
+	// lock (callbackAt). The maps stay what is registered; this is how it
 	// is found.
 	cbDir unsafe.Pointer // *cbDirectory, read and written atomically
 	// fastInfos is the stack goFastCallback takes its FastCallbackInfo
 	// from, fastDepth how much of it the calls in progress hold.
 	fastInfos []*FastCallbackInfo
 	fastDepth int
+	// stringBuf is where Value.String reads short strings (stringRoom).
+	stringBuf []byte
 
 	null      *Value
 	undefined *Value
@@ -545,16 +547,15 @@ func (i *Isolate) registerFastCallback(cb FastCallback) int {
 		i.fastCbs = map[int]FastCallback{}
 	}
 	i.fastCbs[ref] = cb
-	i.publishCallback(ref, &cbSlot{fast: cb})
+	i.publishCallback(ref, *(*unsafe.Pointer)(unsafe.Pointer(&cb)), 1)
 	i.cbMutex.Unlock()
 	return ref
 }
 
 func (i *Isolate) getFastCallback(ref int) FastCallback {
-	if s := i.callbackSlot(ref); s != nil {
-		return s.fast
-	}
-	return nil
+	var cb FastCallback
+	*(*unsafe.Pointer)(unsafe.Pointer(&cb)) = i.callbackAt(ref, 1)
+	return cb
 }
 
 func (i *Isolate) registerCallback(cb FunctionCallback) int {
@@ -562,7 +563,7 @@ func (i *Isolate) registerCallback(cb FunctionCallback) int {
 	i.cbSeq++
 	ref := i.cbSeq
 	i.cbs[ref] = cb
-	i.publishCallback(ref, &cbSlot{fn: cb})
+	i.publishCallback(ref, *(*unsafe.Pointer)(unsafe.Pointer(&cb)), 0)
 	i.cbMutex.Unlock()
 	return ref
 }
@@ -589,23 +590,22 @@ const (
 	cbChunkMask = cbChunkSize - 1
 )
 
-// cbSlot is one registered callback: fn or fast, never both.
-type cbSlot struct {
-	fn   FunctionCallback
-	fast FastCallback
-}
-
+// cbChunk holds the callbacks themselves -- a func value is one pointer --
+// the FunctionCallbacks first and the FastCallbacks after them, so that one
+// load of a slot is the callback and its kind is never in doubt. A slot
+// pointing at a record of the two was one more cache miss on a call.
 type cbChunk struct {
-	slots [cbChunkSize]unsafe.Pointer // *cbSlot
+	slots [2][cbChunkSize]unsafe.Pointer
 	// live is how many slots are set. Guarded by cbMutex.
 	live int
 }
 
 type cbDirectory []unsafe.Pointer // *cbChunk
 
-// publishCallback files slot under ref, or withdraws ref when slot is nil.
+// publishCallback files cb, a func value of kind 0 (FunctionCallback) or 1
+// (FastCallback), under ref, or withdraws ref from the kind when cb is nil.
 // cbMutex is held.
-func (i *Isolate) publishCallback(ref int, slot *cbSlot) {
+func (i *Isolate) publishCallback(ref int, cb unsafe.Pointer, kind int) {
 	if ref < 0 {
 		return
 	}
@@ -615,7 +615,7 @@ func (i *Isolate) publishCallback(ref int, slot *cbSlot) {
 	}
 	c := ref >> cbChunkBits
 	if c >= len(dir) {
-		if slot == nil {
+		if cb == nil {
 			return
 		}
 		size := 2 * len(dir)
@@ -631,17 +631,17 @@ func (i *Isolate) publishCallback(ref int, slot *cbSlot) {
 	}
 	chunk := (*cbChunk)(atomic.LoadPointer(&dir[c]))
 	if chunk == nil {
-		if slot == nil {
+		if cb == nil {
 			return
 		}
 		chunk = new(cbChunk)
 		atomic.StorePointer(&dir[c], unsafe.Pointer(chunk))
 	}
-	was := atomic.SwapPointer(&chunk.slots[ref&cbChunkMask], unsafe.Pointer(slot))
+	was := atomic.SwapPointer(&chunk.slots[kind][ref&cbChunkMask], cb)
 	switch {
-	case was == nil && slot != nil:
+	case was == nil && cb != nil:
 		chunk.live++
-	case was != nil && slot == nil:
+	case was != nil && cb == nil:
 		chunk.live--
 		if chunk.live == 0 {
 			atomic.StorePointer(&dir[c], nil)
@@ -649,8 +649,8 @@ func (i *Isolate) publishCallback(ref int, slot *cbSlot) {
 	}
 }
 
-// callbackSlot is the callback registered under ref, or nil.
-func (i *Isolate) callbackSlot(ref int) *cbSlot {
+// callbackAt is the func value of that kind registered under ref, or nil.
+func (i *Isolate) callbackAt(ref, kind int) unsafe.Pointer {
 	p := (*cbDirectory)(atomic.LoadPointer(&i.cbDir))
 	if p == nil || ref < 0 {
 		return nil
@@ -663,7 +663,7 @@ func (i *Isolate) callbackSlot(ref int) *cbSlot {
 	if chunk == nil {
 		return nil
 	}
-	return (*cbSlot)(atomic.LoadPointer(&chunk.slots[ref&cbChunkMask]))
+	return atomic.LoadPointer(&chunk.slots[kind][ref&cbChunkMask])
 }
 
 // CallbackCount is how many Go callbacks this isolate holds on behalf of the
@@ -682,15 +682,15 @@ func (i *Isolate) unregisterCallback(ref int) {
 	i.cbMutex.Lock()
 	delete(i.cbs, ref)
 	delete(i.fastCbs, ref)
-	i.publishCallback(ref, nil)
+	i.publishCallback(ref, nil, 0)
+	i.publishCallback(ref, nil, 1)
 	i.cbMutex.Unlock()
 }
 
 func (i *Isolate) getCallback(ref int) FunctionCallback {
-	if s := i.callbackSlot(ref); s != nil {
-		return s.fn
-	}
-	return nil
+	var cb FunctionCallback
+	*(*unsafe.Pointer)(unsafe.Pointer(&cb)) = i.callbackAt(ref, 0)
+	return cb
 }
 
 // PumpMessageLoop runs one foreground task V8's platform holds for this

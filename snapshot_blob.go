@@ -228,6 +228,7 @@ type tableCounts struct {
 func (t *CallbackTable) CountCalls(on bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	defer t.watch()
 	if !on {
 		t.counting = nil
 		return
@@ -286,6 +287,7 @@ func (t *CallbackTable) count(k int) {
 func (t *CallbackTable) SetGuard(guard func(k int) bool) {
 	t.mu.Lock()
 	t.guard = guard
+	t.watch()
 	t.mu.Unlock()
 }
 

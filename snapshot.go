@@ -57,8 +57,16 @@ const noCallback = -1 << 31
 
 // CallbackTable is the set of callbacks a context's snapshot templates call.
 type CallbackTable struct {
-	mu      sync.RWMutex
-	entries []interface{} // FunctionCallback or FastCallback; index k-1
+	mu sync.RWMutex
+	// n and room are the entries, a tableEntry for each k-1, read without mu
+	// by every call into the table: n is raised once the entry is written,
+	// and room is replaced by a larger copy before n passes its size, so a
+	// reader that loads n first finds every entry below it.
+	n    int32
+	room unsafe.Pointer // *[]tableEntry, its length its capacity
+	// watched is set while calls are counted or guarded, so that a call that
+	// is neither asks for neither.
+	watched int32
 	// counting is set while calls are counted (CountCalls).
 	counting *tableCounts
 	// guard, when set, is asked before entry k is called, and a false answer
@@ -70,41 +78,80 @@ type CallbackTable struct {
 	base int
 }
 
+// tableEntry is one callback: fn or fast, never both.
+type tableEntry struct {
+	fn   FunctionCallback
+	fast FastCallback
+}
+
 // NewCallbackTable makes an empty table.
 func NewCallbackTable() *CallbackTable { return &CallbackTable{} }
 
 func (t *CallbackTable) add(cb interface{}) int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.entries = append(t.entries, cb)
-	return len(t.entries) + t.base
+	var e tableEntry
+	switch cb := cb.(type) {
+	case FunctionCallback:
+		e.fn = cb
+	case FastCallback:
+		e.fast = cb
+	}
+	n := int(t.n)
+	var room []tableEntry
+	if p := (*[]tableEntry)(t.room); p != nil {
+		room = *p
+	}
+	if n == len(room) {
+		grown := make([]tableEntry, 2*n+64)
+		copy(grown, room)
+		atomic.StorePointer(&t.room, unsafe.Pointer(&grown))
+		room = grown
+	}
+	room[n] = e
+	atomic.StoreInt32(&t.n, int32(n+1))
+	return n + 1 + t.base
 }
 
-func (t *CallbackTable) at(k int) interface{} {
-	t.mu.RLock()
-	k -= t.base
-	if k < 1 || k > len(t.entries) {
-		t.mu.RUnlock()
+// watch keeps watched in step with counting and guard. mu is held.
+func (t *CallbackTable) watch() {
+	var on int32
+	if t.counting != nil || t.guard != nil {
+		on = 1
+	}
+	atomic.StoreInt32(&t.watched, on)
+}
+
+// at is entry k, or nil. base is set while the table is empty, before any
+// context calls into it.
+func (t *CallbackTable) at(k int) *tableEntry {
+	i := k - t.base - 1
+	if i < 0 || i >= int(atomic.LoadInt32(&t.n)) {
 		return nil
 	}
-	cb := t.entries[k-1]
+	e := &(*(*[]tableEntry)(atomic.LoadPointer(&t.room)))[i]
+	if atomic.LoadInt32(&t.watched) != 0 && !t.admit(k) {
+		return nil
+	}
+	return e
+}
+
+// admit counts a call to entry k where calls are counted, and asks the guard
+// where there is one.
+func (t *CallbackTable) admit(k int) bool {
+	t.mu.RLock()
 	counting := t.counting != nil
 	guard := t.guard
 	t.mu.RUnlock()
 	if counting {
-		t.count(k + t.base)
+		t.count(k)
 	}
-	if guard != nil && !guard(k+t.base) {
-		return nil
-	}
-	return cb
+	return guard == nil || guard(k)
 }
 
 // Len is the number of callbacks in the table.
 func (t *CallbackTable) Len() int {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	return len(t.entries)
+	return int(atomic.LoadInt32(&t.n))
 }
 
 // SetCallbackTable names the table this context's snapshot templates call
@@ -119,8 +166,10 @@ func lookupFunctionCallback(ctx *Context, ref int) FunctionCallback {
 		if ctx.callbacks == nil {
 			return nil
 		}
-		cb, _ := ctx.callbacks.at(-ref).(FunctionCallback)
-		return cb
+		if e := ctx.callbacks.at(-ref); e != nil {
+			return e.fn
+		}
+		return nil
 	}
 	return ctx.iso.getCallback(ref)
 }
@@ -130,8 +179,10 @@ func lookupFastCallback(ctx *Context, ref int) FastCallback {
 		if ctx.callbacks == nil {
 			return nil
 		}
-		cb, _ := ctx.callbacks.at(-ref).(FastCallback)
-		return cb
+		if e := ctx.callbacks.at(-ref); e != nil {
+			return e.fast
+		}
+		return nil
 	}
 	return ctx.iso.getFastCallback(ref)
 }

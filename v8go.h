@@ -127,8 +127,33 @@ typedef struct {
   int64_t endTime;
 } CPUProfile;
 
+// ValueNote is what a value is, told along with its handle: NoteKnown when
+// it was looked at, the kind bits below, and num -- a boolean's 0 or 1, an
+// int32's value, an object's internal field 0 where that holds an int32
+// (NoteField). A value of none of the kinds (a symbol, a BigInt) is NoteKnown
+// alone.
+enum {
+  NoteKnown = 1,
+  NoteUndefined = 2,
+  NoteNull = 4,
+  NoteBool = 8,
+  NoteNumber = 16,
+  NoteInt32 = 32,
+  NoteString = 64,
+  NoteObject = 128,
+  NoteFunction = 256,
+  NoteField = 512,
+};
+typedef struct {
+  uint32_t kind;
+  int32_t num;
+} ValueNote;
+
 typedef struct {
   ValuePtr value;
+  // note describes value; its kind is 0 where the function that made it does
+  // not say.
+  ValueNote note;
   RtnError error;
 } RtnValue;
 
@@ -507,6 +532,9 @@ extern void ValueSetWeakReleasing(ValuePtr ptr);
 // when V8 collects the value the handle is freed and token goes to the
 // process's weak token handler (goWeakTokenCallback).
 extern void ValueSetWeakToken(ValuePtr ptr, int64_t token);
+extern void ValuesSetWeakToken(int n, ValuePtr* ptrs, int64_t* tokens);
+// ValueDescribe is what ptr is (ValueNote).
+extern ValueNote ValueDescribe(ValuePtr ptr);
 // ContextSetWeak makes the context's own handle on its V8 context weak: once
 // nothing else reaches the context, V8 collects it, and token goes to the
 // process's context handler (goContextCollectedToken). ContextClearWeak makes
@@ -678,8 +706,10 @@ extern RtnValue NewValueBigIntFromWords(IsolatePtr iso_ptr,
                                         int word_count,
                                         const uint64_t* words);
 void ValueRelease(ValuePtr ptr);
-extern RtnString ValueToString(ValuePtr ptr);
-extern RtnString ValueToWTF8String(ValuePtr ptr);
+// The string is written to buf when it fits in cap bytes (data is then buf),
+// and to malloc'd memory the caller frees otherwise.
+extern RtnString ValueToString(ValuePtr ptr, char* buf, int cap);
+extern RtnString ValueToWTF8String(ValuePtr ptr, char* buf, int cap);
 extern RtnValue NewValueStringUTF16(IsolatePtr iso_ptr,
                                     const uint16_t* v,
                                     int v_length);

@@ -224,7 +224,7 @@ func (c *Context) TakeException() *Value {
 	if ptr == nil {
 		return nil
 	}
-	return &Value{ptr, c}
+	return &Value{ptr: ptr, ctx: c}
 }
 
 // Global returns the global proxy object.
@@ -236,7 +236,7 @@ func (c *Context) TakeException() *Value {
 // global proxy object.
 func (c *Context) Global() *Object {
 	valPtr := C.ContextGlobal(c.ptr)
-	v := &Value{valPtr, c}
+	v := &Value{ptr: valPtr, ctx: c}
 	return &Object{v}
 }
 
@@ -253,7 +253,7 @@ func (c *Context) Global() *Object {
 func (c *Context) PrivateSymbol(name string) *Value {
 	cname := C.CString(name)
 	defer C.free(unsafe.Pointer(cname))
-	return &Value{C.ContextPrivateSymbol(c.ptr, cname), c}
+	return &Value{ptr: C.ContextPrivateSymbol(c.ptr, cname), ctx: c}
 }
 
 // PrivateSymbolFunction is a function of this context that answers
@@ -278,7 +278,7 @@ func (c *Context) PrivateSymbolFunction() (*Function, error) {
 // The handle is owned by the caller.
 func (c *Context) SecurityToken() *Value {
 	valPtr := C.ContextSecurityToken(c.ptr)
-	return &Value{valPtr, c}
+	return &Value{ptr: valPtr, ctx: c}
 }
 
 // SetSecurityToken makes this context share token's identity, so that a context
@@ -431,14 +431,14 @@ func valueResult(ctx *Context, rtn C.RtnValue) (*Value, error) {
 	if rtn.value == nil {
 		return nil, newJSError(rtn.error)
 	}
-	return &Value{rtn.value, ctx}, nil
+	return &Value{ptr: rtn.value, ctx: ctx, note: rtn.note}, nil
 }
 
 func objectResult(ctx *Context, rtn C.RtnValue) (*Object, error) {
 	if rtn.value == nil {
 		return nil, newJSError(rtn.error)
 	}
-	return &Object{&Value{rtn.value, ctx}}, nil
+	return &Object{&Value{ptr: rtn.value, ctx: ctx, note: rtn.note}}, nil
 }
 
 // CodeGenerationCheck is asked about one compilation from a string, and

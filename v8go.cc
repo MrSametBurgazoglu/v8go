@@ -182,6 +182,16 @@ struct m_ctx {
   // ContextSetWeak; weak_token is what its collection reported.
   bool collected = false;
   int64_t weak_token = 0;
+  // recent is, on an isolate's internal context only, the contexts lately
+  // called back in by their reference (contextOf). Read and written under the
+  // isolate's lock.
+  static const int kRecent = 64;
+  struct {
+    int ref = 0;
+    m_ctx* ctx = nullptr;
+  } recent[kRecent];
+  // filed is where the isolate's internal context keeps this one in recent.
+  m_ctx** filed = nullptr;
 };
 
 static void contextDelete(m_ctx* ctx);
@@ -218,11 +228,75 @@ struct ContextUse {
   m_ctx* ctx_;
 };
 
+// ValueHandle is what an m_value holds: a Global, or -- for a callback's
+// receiver and arguments while the call runs -- the Local V8 made the call
+// with. Most bindings read an argument and are done with it, and a Global made
+// and destroyed for each was a node taken from V8's handle storage and given
+// back for every value of every call. The Local lives in the frame of the
+// C++ callback that made the call, which outlives every use inside it; one
+// still held when that frame ends is made a Global then (CallValues), and one
+// made weak is made a Global first, so nothing outside this file can tell.
+class ValueHandle {
+ public:
+  Local<Value> Get(Isolate* iso) const {
+    return local_.IsEmpty() ? global_.Get(iso) : local_;
+  }
+  bool IsEmpty() const { return local_.IsEmpty() && global_.IsEmpty(); }
+  bool IsWeak() const { return local_.IsEmpty() && global_.IsWeak(); }
+  void Reset() {
+    local_.Clear();
+    if (!global_.IsEmpty()) {
+      global_.Reset();
+    }
+  }
+  void Reset(Isolate* iso, const Global<Value>& other) {
+    local_.Clear();
+    global_.Reset(iso, other);
+  }
+  ValueHandle& operator=(Global<Value>&& other) {
+    local_.Clear();
+    global_ = std::move(other);
+    return *this;
+  }
+  void Borrow(Isolate* iso, Local<Value> value) {
+    iso_ = iso;
+    local_ = value;
+  }
+  // Keep makes a borrowed value the handle's own.
+  void Keep() {
+    if (!local_.IsEmpty()) {
+      global_.Reset(iso_, local_);
+      local_.Clear();
+    }
+  }
+  template <typename P>
+  void SetWeak(P* parameter,
+               typename WeakCallbackInfo<P>::Callback callback,
+               WeakCallbackType type) {
+    Keep();
+    global_.SetWeak(parameter, callback, type);
+  }
+  template <typename P>
+  P* ClearWeak() {
+    return global_.template ClearWeak<P>();
+  }
+  void ClearWeak() {
+    if (local_.IsEmpty()) {
+      global_.ClearWeak();
+    }
+  }
+
+ private:
+  Global<Value> global_;
+  Local<Value> local_;
+  Isolate* iso_ = nullptr;
+};
+
 struct m_value {
   long id;
   Isolate* iso;
   m_ctx* ctx;
-  Global<Value> ptr;
+  ValueHandle ptr;
   // weak_token is what a token-weak handle reports when it is collected
   // (ValueSetWeakToken); zero otherwise.
   int64_t weak_token = 0;
@@ -233,7 +307,60 @@ struct m_value {
   // tracked (id != 0).
   m_value* prev = nullptr;
   m_value* next = nullptr;
+  // home is the slot of the running callback that made this value for its
+  // receiver or an argument (CallValues), emptied when the value is freed
+  // before the call ends.
+  m_value** home = nullptr;
+
+  m_value() = default;
+  ~m_value() {
+    if (home != nullptr) {
+      *home = nullptr;
+    }
+  }
+  m_value(const m_value&) = delete;
+  m_value& operator=(const m_value&) = delete;
+
+  // Values are made and freed one or more a call, so their memory is kept
+  // on a short list per thread rather than handed back to the allocator.
+  static void* operator new(size_t size);
+  static void operator delete(void* p);
 };
+
+namespace {
+struct ValuePool {
+  static const int kMax = 256;
+  void* free[kMax];
+  int n = 0;
+  // A thread's end runs destructors in no useful order against a value freed
+  // later on it: closed sends those to the allocator.
+  bool closed = false;
+  ~ValuePool() {
+    closed = true;
+    while (n > 0) {
+      ::operator delete(free[--n]);
+    }
+  }
+};
+thread_local ValuePool valuePool;
+}  // namespace
+
+void* m_value::operator new(size_t size) {
+  ValuePool& pool = valuePool;
+  if (pool.n > 0) {
+    return pool.free[--pool.n];
+  }
+  return ::operator new(size);
+}
+
+void m_value::operator delete(void* p) {
+  ValuePool& pool = valuePool;
+  if (p != nullptr && !pool.closed && pool.n < ValuePool::kMax) {
+    pool.free[pool.n++] = p;
+    return;
+  }
+  ::operator delete(p);
+}
 
 inline void ValueList::add(m_value* val) {
   count++;
@@ -382,9 +509,35 @@ extern "C" {
 
 /********** Isolate **********/
 
-#define ISOLATE_SCOPE(iso)           \
-  Locker locker(iso);                \
-  Isolate::Scope isolate_scope(iso); \
+// IsolateEntry is a Locker and an Isolate::Scope, or nothing when this thread
+// is already inside the isolate: a binding that asks V8 something from within
+// a callback. An isolate is only ever entered here behind its Locker, so one
+// that is the thread's current isolate is one the thread has locked.
+class IsolateEntry {
+ public:
+  explicit IsolateEntry(Isolate* iso) {
+    if (Isolate::TryGetCurrent() != iso) {
+      new (&locker_) Locker(iso);
+      iso->Enter();
+      iso_ = iso;
+    }
+  }
+  ~IsolateEntry() {
+    if (iso_ != nullptr) {
+      iso_->Exit();
+      reinterpret_cast<Locker*>(&locker_)->~Locker();
+    }
+  }
+  IsolateEntry(const IsolateEntry&) = delete;
+  IsolateEntry& operator=(const IsolateEntry&) = delete;
+
+ private:
+  alignas(Locker) char locker_[sizeof(Locker)];
+  Isolate* iso_ = nullptr;
+};
+
+#define ISOLATE_SCOPE(iso)       \
+  IsolateEntry iso_entry(iso);   \
   HandleScope handle_scope(iso);
 
 #define ISOLATE_SCOPE_INTERNAL_CONTEXT(iso) \
@@ -472,6 +625,118 @@ IsolatePtr NewIsolateWithOptions(IsolateOptions opts) {
 static inline m_ctx* isolateInternalContext(Isolate* iso) {
   return static_cast<m_ctx*>(iso->GetData(0));
 }
+
+// contextOf is goContext without the crossing for a context already found
+// once: every call V8 makes into Go resolves the context it runs in, and the
+// answer changes only when a context closes, which is where it is forgotten
+// (ContextFree). The isolate's lock is held.
+static m_ctx* contextOf(Isolate* iso, int ref) {
+  m_ctx* internal = isolateInternalContext(iso);
+  if (internal == nullptr) {
+    return goContext(ref);
+  }
+  auto& slot = internal->recent[ref & (m_ctx::kRecent - 1)];
+  if (slot.ctx != nullptr && slot.ref == ref) {
+    return slot.ctx;
+  }
+  m_ctx* ctx = goContext(ref);
+  if (ctx != nullptr && ctx->iso == iso) {
+    if (slot.ctx != nullptr) {
+      slot.ctx->filed = nullptr;
+    }
+    slot.ref = ref;
+    slot.ctx = ctx;
+    ctx->filed = &slot.ctx;
+  }
+  return ctx;
+}
+
+// describe says what a value is, and the small number it holds, for the Go
+// side to answer its type questions from without a crossing each
+// (Value.kind).
+static inline void describe(Local<Value> v, ValueNote* note) {
+  note->num = 0;
+  if (v->IsUndefined()) {
+    note->kind = NoteKnown | NoteUndefined;
+  } else if (v->IsNull()) {
+    note->kind = NoteKnown | NoteNull;
+  } else if (v->IsString()) {
+    note->kind = NoteKnown | NoteString;
+  } else if (v->IsTrue()) {
+    note->kind = NoteKnown | NoteBool;
+    note->num = 1;
+  } else if (v->IsFalse()) {
+    note->kind = NoteKnown | NoteBool;
+  } else if (v->IsInt32()) {
+    note->kind = NoteKnown | NoteNumber | NoteInt32;
+    note->num = v.As<Int32>()->Value();
+  } else if (v->IsObject()) {
+    note->kind = NoteKnown | NoteObject;
+    Local<Object> obj = v.As<Object>();
+    if (obj->InternalFieldCount() > 0) {
+      Local<Data> field = obj->GetInternalField(0);
+      if (!field.IsEmpty() && field->IsValue() &&
+          field.As<Value>()->IsInt32()) {
+        note->kind |= NoteField;
+        note->num = field.As<Value>().As<Int32>()->Value();
+      }
+    } else if (v->IsFunction()) {
+      note->kind |= NoteFunction;
+    }
+  } else if (v->IsNumber()) {
+    note->kind = NoteKnown | NoteNumber;
+  } else {
+    note->kind = NoteKnown;
+  }
+}
+
+// CallValues is a callback's receiver and arguments as the Go side sees them:
+// borrowed for the call, and settled when it is over -- freed where the
+// callback gave them up (release), made the Go side's own where it did not.
+struct CallValues {
+  CallValues(Isolate* iso, m_ctx* ctx, ValuePtr* slots, ValueNote* notes)
+      : iso_(iso), ctx_(ctx), slots_(slots), notes_(notes) {}
+  void add(Local<Value> v) {
+    m_value* val = new m_value;
+    val->id = 0;
+    val->iso = iso_;
+    val->ctx = ctx_;
+    val->ptr.Borrow(iso_, v);
+    val->home = &slots_[n_];
+    slots_[n_] = tracked_value(ctx_, val);
+    describe(v, &notes_[n_]);
+    n_++;
+  }
+  ~CallValues() {
+    for (int i = 0; i < n_; i++) {
+      m_value* val = slots_[i];
+      if (val == nullptr) {
+        continue;  // released during the call, or its context was closed
+      }
+      if (release) {
+        if (val->id != 0 && val->ctx != nullptr) {
+          val->ctx->vals.remove(val);
+        }
+        val->ptr.Reset();
+        delete val;
+      } else {
+        val->ptr.Keep();
+        val->home = nullptr;
+      }
+    }
+  }
+  CallValues(const CallValues&) = delete;
+  CallValues& operator=(const CallValues&) = delete;
+
+  int release = 0;
+
+ private:
+  Isolate* iso_;
+  m_ctx* ctx_;
+  ValuePtr* slots_;
+  ValueNote* notes_;
+  int n_ = 0;
+};
 
 void IsolatePerformMicrotaskCheckpoint(IsolatePtr iso) {
   ISOLATE_SCOPE(iso)
@@ -2010,7 +2275,7 @@ static void functionCallback(const FunctionCallbackInfo<Value>& info,
     return;
   }
   int ctx_ref = ref_val.As<Integer>()->Value();
-  m_ctx* ctx = goContext(ctx_ref);
+  m_ctx* ctx = contextOf(iso, ctx_ref);
   if (ctx == nullptr) {
     // The context that owns this function has been closed while something
     // still held the function: a document that has gone away, called from one
@@ -2041,25 +2306,13 @@ static void functionCallback(const FunctionCallbackInfo<Value>& info,
   m_ctx* internal_ctx = isolateInternalContext(iso);
   long internal_val_watermark = internal_ctx ? internal_ctx->nextValId : 0;
 
-  m_value* _this = new m_value;
-  _this->id = 0;
-  _this->iso = iso;
-  _this->ctx = ctx;
-  _this->ptr.Reset(iso, Global<Value>(
-                            iso, info.This()));
-
   int args_count = info.Length();
   ValuePtr thisAndArgs[args_count + 1];
-  thisAndArgs[0] = tracked_value(ctx, _this);
-  ValuePtr* args = thisAndArgs + 1;
+  ValueNote notes[args_count + 1];
+  CallValues values(iso, ctx, thisAndArgs, notes);
+  values.add(info.This());
   for (int i = 0; i < args_count; i++) {
-    m_value* val = new m_value;
-    val->id = 0;
-    val->iso = iso;
-    val->ctx = ctx;
-    val->ptr.Reset(
-        iso, Global<Value>(iso, info[i]));
-    args[i] = tracked_value(ctx, val);
+    values.add(info[i]);
   }
 
   // The receiver's internal field 0, read here rather than fetched back: see
@@ -2068,25 +2321,17 @@ static void functionCallback(const FunctionCallbackInfo<Value>& info,
   // something else there — reports the sentinel and the Go side falls back to
   // the general path.
   int64_t this_field0 = kNoInternalField;
-  {
-    Local<Object> self = info.This();
-    if (self->InternalFieldCount() > 0) {
-      Local<Data> field = self->GetInternalField(0);
-      if (!field.IsEmpty() && field->IsValue()) {
-        Local<Value> value = field.As<Value>();
-        if (value->IsInt32()) {
-          this_field0 = value.As<Int32>()->Value();
-        }
-      }
-    }
+  if (notes[0].kind & NoteField) {
+    this_field0 = notes[0].num;
   }
 
   int table_ref = ctx_ref;
   if (receiverRealm && callback_ref < 0 && callback_ref != kNoCallback) {
     table_ref = tableContextRef(iso, info.This(), ctx_ref);
   }
-  ValuePtr val = goFunctionCallbackIn(ctx_ref, table_ref, callback_ref,
-                                      thisAndArgs, args_count, this_field0);
+  ValuePtr val =
+      goFunctionCallbackIn(ctx_ref, table_ref, callback_ref, thisAndArgs, notes,
+                           args_count, this_field0, &values.release);
   if (val != nullptr) {
     info.GetReturnValue().Set(val->ptr.Get(iso));
 
@@ -2240,6 +2485,31 @@ static int fastSpecBits(const char* spec) {
   return bits;
 }
 
+// oneByteInto: see ValueToString.
+static inline int oneByteInto(Isolate* iso,
+                              Local<String> str,
+                              char* buf,
+                              int cap);
+
+// FastArgBytes holds a string argument's bytes for the call: in place while
+// they are few, as a name or an id is.
+struct FastArgBytes {
+  char near[120];
+  char* far = nullptr;
+  char* room(size_t n) {
+    if (n <= sizeof(near)) {
+      return near;
+    }
+    far = static_cast<char*>(malloc(n));
+    return far;
+  }
+  ~FastArgBytes() {
+    if (far != nullptr) {
+      free(far);
+    }
+  }
+};
+
 // fastDecode fills |out| for one argument. |storage| owns a string's bytes
 // for the rest of the call. False means a conversion threw: the exception is
 // pending and the call must return without running the binding.
@@ -2248,7 +2518,7 @@ static bool fastDecode(Isolate* iso,
                        Local<Value> v,
                        int code,
                        FastArg* out,
-                       std::string* storage) {
+                       FastArgBytes* storage) {
   out->i32 = 0;
   out->f64 = 0;
   out->str = nullptr;
@@ -2293,10 +2563,16 @@ static bool fastDecode(Isolate* iso,
   } else {
     return true;
   }
+  int one = oneByteInto(iso, str, storage->near, sizeof(storage->near));
+  if (one >= 0) {
+    out->str = storage->near;
+    out->len = one;
+    return true;
+  }
   size_t len = str->Utf8LengthV2(iso);
-  storage->resize(len);
-  str->WriteUtf8V2(iso, storage->data(), len);
-  out->str = storage->data();
+  char* data = storage->room(len);
+  str->WriteUtf8V2(iso, data, len);
+  out->str = data;
   out->len = static_cast<int>(len);
   return true;
 }
@@ -2379,7 +2655,7 @@ static void FastFunctionTemplateCallback(
 
   int args_count = info.Length();
   FastArg args[kFastMaxArgs];
-  std::string storage[kFastMaxArgs];
+  FastArgBytes storage[kFastMaxArgs];
   for (int i = 0; i < kFastMaxArgs; i++) {
     int code = (spec >> (2 * i)) & 3;
     if (code == 0) {
@@ -2739,6 +3015,12 @@ void ValueSetWeakToken(ValuePtr ptr, int64_t token) {
   ptr->ptr.SetWeak(ptr, weakTokenCallback, WeakCallbackType::kParameter);
 }
 
+void ValuesSetWeakToken(int n, ValuePtr* ptrs, int64_t* tokens) {
+  for (int i = 0; i < n; i++) {
+    ValueSetWeakToken(ptrs[i], tokens[i]);
+  }
+}
+
 void ValueSetWeakReleasing(ValuePtr ptr) {
   if (ptr == nullptr || ptr->ptr.IsEmpty()) {
     return;
@@ -3021,7 +3303,7 @@ bool interceptorContext(const PropertyCallbackInfo<T>& info,
     return false;
   }
   *ctx_ref = ref_val.As<Integer>()->Value();
-  *ctx = goContext(*ctx_ref);
+  *ctx = contextOf(iso, *ctx_ref);
   *table_ref = *ctx_ref;
   if (*callback_ref < 0) {
     *table_ref = tableContextRef(iso, info.Holder(), *ctx_ref);
@@ -3043,35 +3325,28 @@ ValuePtr callInterceptor(Isolate* iso,
                          int callback_ref,
                          int table_ref) {
   ContextUse ctx_use(ctx);
-  m_value* _this = new m_value;
-  _this->id = 0;
-  _this->iso = iso;
-  _this->ctx = ctx;
-  _this->ptr.Reset(iso, Global<Value>(iso, self));
-
   ValuePtr thisAndArgs[3];
-  thisAndArgs[0] = tracked_value(ctx, _this);
+  ValueNote notes[3];
+  CallValues values(iso, ctx, thisAndArgs, notes);
+  values.add(self);
   for (int i = 0; i < argc && i < 2; i++) {
-    m_value* arg = new m_value;
-    arg->id = 0;
-    arg->iso = iso;
-    arg->ctx = ctx;
-    arg->ptr.Reset(iso, Global<Value>(iso, args[i]));
-    thisAndArgs[i + 1] = tracked_value(ctx, arg);
+    values.add(args[i]);
   }
-
   int64_t this_field0 = kNoInternalField;
-  if (self->InternalFieldCount() > 0) {
-    Local<Data> field = self->GetInternalField(0);
-    if (!field.IsEmpty() && field->IsValue()) {
-      Local<Value> value = field.As<Value>();
-      if (value->IsInt32()) {
-        this_field0 = value.As<Int32>()->Value();
-      }
+  if (notes[0].kind & NoteField) {
+    this_field0 = notes[0].num;
+  }
+  ValuePtr val = goFunctionCallbackIn(ctx_ref, table_ref, callback_ref,
+                                      thisAndArgs, notes, argc, this_field0,
+                                      &values.release);
+  // The caller reads the answer after this frame is gone, so one that is the
+  // receiver or an argument is not freed with the rest.
+  for (int i = 0; val != nullptr && i <= argc && i < 3; i++) {
+    if (thisAndArgs[i] == val) {
+      values.release = 0;
     }
   }
-  return goFunctionCallbackIn(ctx_ref, table_ref, callback_ref, thisAndArgs,
-                              argc, this_field0);
+  return val;
 }
 
 // invoke runs one operation's callback and answers its result, or an empty
@@ -3702,8 +3977,7 @@ void ObjectTemplateSetCrossOriginHandlerByToken(TemplatePtr ptr) {
 
 #define LOCAL_CONTEXT(ctx)                      \
   Isolate* iso = ctx->iso;                      \
-  Locker locker(iso);                           \
-  Isolate::Scope isolate_scope(iso);            \
+  IsolateEntry iso_entry(iso);                  \
   ContextUse ctx_use(ctx);                      \
   HandleScope handle_scope(iso);                \
   TryCatch try_catch(iso);                      \
@@ -3905,6 +4179,16 @@ int ContextInUse(ContextPtr ctx) {
 void ContextFree(ContextPtr ctx) {
   if (ctx == nullptr) {
     return;
+  }
+  if (ctx->filed != nullptr) {
+    *ctx->filed = nullptr;
+    ctx->filed = nullptr;
+  }
+  for (auto& slot : ctx->recent) {
+    if (slot.ctx != nullptr) {
+      slot.ctx->filed = nullptr;
+      slot.ctx = nullptr;
+    }
   }
   ctx->ptr.Reset();
 
@@ -4303,8 +4587,7 @@ ValuePtr ContextGlobal(ContextPtr ctx) {
 
 #define LOCAL_VALUE(val)                   \
   Isolate* iso = val->iso;                 \
-  Locker locker(iso);                      \
-  Isolate::Scope isolate_scope(iso);       \
+  IsolateEntry iso_entry(iso);             \
   HandleScope handle_scope(iso);           \
   TryCatch try_catch(iso);                 \
   m_ctx* ctx = val->ctx;                   \
@@ -4555,9 +4838,47 @@ RtnString ValueToDetailString(ValuePtr ptr) {
   return rtn;
 }
 
-RtnString ValueToString(ValuePtr ptr) {
+// oneByteInto writes str to buf when it is a one-byte string of ASCII that
+// fits, which is most strings a page hands a binding, and answers its length;
+// -1 leaves the caller to V8's transcoder.
+static inline int oneByteInto(Isolate* iso,
+                              Local<String> str,
+                              char* buf,
+                              int cap) {
+  int len = str->Length();
+  if (len > cap || !str->IsOneByte()) {
+    return -1;
+  }
+  str->WriteOneByteV2(iso, 0, len, reinterpret_cast<uint8_t*>(buf));
+  uint8_t high = 0;
+  for (int i = 0; i < len; i++) {
+    high |= static_cast<uint8_t>(buf[i]);
+  }
+  return high < 0x80 ? len : -1;
+}
+
+ValueNote ValueDescribe(ValuePtr ptr) {
+  Isolate* iso = ptr->iso;
+  ISOLATE_SCOPE(iso);
+  ValueNote note = {0, 0};
+  Local<Value> value = ptr->ptr.Get(iso);
+  if (!value.IsEmpty()) {
+    describe(value, &note);
+  }
+  return note;
+}
+
+RtnString ValueToString(ValuePtr ptr, char* buf, int cap) {
   LOCAL_VALUE(ptr);
   RtnString rtn = {0};
+  if (value->IsString()) {
+    int n = oneByteInto(iso, value.As<String>(), buf, cap);
+    if (n >= 0) {
+      rtn.data = buf;
+      rtn.length = n;
+      return rtn;
+    }
+  }
   // String::Utf8Value will result in an empty string if conversion to a string
   // fails
   // TODO: Consider propagating the JS error. A fallback value could be returned
@@ -4570,12 +4891,18 @@ RtnString ValueToString(ValuePtr ptr) {
   return rtn;
 }
 
-RtnString ValueToWTF8String(ValuePtr ptr) {
+RtnString ValueToWTF8String(ValuePtr ptr, char* buf, int cap) {
   LOCAL_VALUE(ptr);
   RtnString rtn = {0};
   Local<String> str;
   if (!value->ToString(local_ctx).ToLocal(&str)) {
     rtn.error = ExceptionError(try_catch, iso, local_ctx);
+    return rtn;
+  }
+  int one = oneByteInto(iso, str, buf, cap);
+  if (one >= 0) {
+    rtn.data = buf;
+    rtn.length = one;
     return rtn;
   }
   // Without kReplaceInvalidUtf8 an unpaired surrogate is written as its own
@@ -5021,6 +5348,7 @@ RtnValue ObjectGetValueKey(ValuePtr ptr, ValuePtr key_ptr) {
   new_val->ctx = ctx;
   new_val->ptr = Global<Value>(iso, result);
   rtn.value = tracked_value(ctx, new_val);
+  describe(result, &rtn.note);
   return rtn;
 }
 
@@ -5054,6 +5382,7 @@ RtnValue ObjectGetPrivate(ValuePtr ptr, const char* name) {
   new_val->ctx = ctx;
   new_val->ptr = Global<Value>(iso, result);
   rtn.value = tracked_value(ctx, new_val);
+  describe(result, &rtn.note);
   return rtn;
 }
 
@@ -5156,6 +5485,7 @@ RtnValue ObjectGet(ValuePtr ptr, const char* key) {
       Global<Value>(iso, result);
 
   rtn.value = tracked_value(ctx, new_val);
+  describe(result, &rtn.note);
   return rtn;
 }
 
@@ -5198,6 +5528,7 @@ RtnValue ObjectGetIdx(ValuePtr ptr, uint32_t idx) {
       Global<Value>(iso, result);
 
   rtn.value = tracked_value(ctx, new_val);
+  describe(result, &rtn.note);
   return rtn;
 }
 
@@ -5418,6 +5749,7 @@ RtnValue FunctionCall(ValuePtr ptr, ValuePtr recv, int argc, ValuePtr args[]) {
   rtnval->ctx = ctx;
   rtnval->ptr = Global<Value>(iso, result);
   rtn.value = tracked_value(ctx, rtnval);
+  describe(result, &rtn.note);
   return rtn;
 }
 
@@ -5445,7 +5777,7 @@ RtnValue FunctionCallInCreationContext(ValuePtr ptr,
       creation->GetNumberOfEmbedderDataFields() > 1) {
     Local<Value> ref_val = creation->GetEmbedderData(1);
     if (!ref_val.IsEmpty() && ref_val->IsInt32()) {
-      creation_ctx = goContext(ref_val.As<Integer>()->Value());
+      creation_ctx = contextOf(iso, ref_val.As<Integer>()->Value());
     }
   }
   if (creation_ctx == nullptr) {
@@ -5465,6 +5797,7 @@ RtnValue FunctionCallInCreationContext(ValuePtr ptr,
   rtnval->ctx = ctx;
   rtnval->ptr = Global<Value>(iso, result);
   rtn.value = tracked_value(ctx, rtnval);
+  describe(result, &rtn.note);
   return rtn;
 }
 
@@ -5485,6 +5818,7 @@ RtnValue FunctionNewInstance(ValuePtr ptr, int argc, ValuePtr args[]) {
   rtnval->ctx = ctx;
   rtnval->ptr = Global<Value>(iso, result);
   rtn.value = tracked_value(ctx, rtnval);
+  describe(result, &rtn.note);
   return rtn;
 }
 

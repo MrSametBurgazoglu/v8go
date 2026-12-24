@@ -30,7 +30,21 @@ type FunctionCallbackInfo struct {
 	// thisField0 is the receiver's internal field 0, read on the C++ side
 	// while it still had the object. See ThisInternalField.
 	thisField0 int64
+	// release is the C++ frame's flag for ReleaseAfter.
+	release *C.int
 }
+
+// callFrame is what one call hands its callback, in one allocation: the info,
+// the receiver, and the values of a call of few arguments.
+type callFrame struct {
+	info FunctionCallbackInfo
+	this Object
+	recv Value
+	args [callFrameArgs]*Value
+	vals [callFrameArgs]Value
+}
+
+const callFrameArgs = 4
 
 // ThisInternalField reports the receiver's internal field 0 when it holds a
 // 32-bit integer, which is the shape an embedder uses to key a native object
@@ -60,6 +74,16 @@ func (i *FunctionCallbackInfo) This() *Object {
 // Args returns a slice of the value arguments that are passed to the JS function.
 func (i *FunctionCallbackInfo) Args() []*Value {
 	return i.args
+}
+
+// ReleaseAfter gives up the receiver and every argument once the callback has
+// returned, the one it returns included: what Release does, for the end of a
+// callback, without a crossing for each. None of them may be used or
+// released after the callback.
+func (i *FunctionCallbackInfo) ReleaseAfter() {
+	if i.release != nil {
+		*i.release = 1
+	}
 }
 
 func (i *FunctionCallbackInfo) Release() {
@@ -151,16 +175,17 @@ func (tmpl *FunctionTemplate) PrototypeMethod(name string, cb FunctionCallback) 
 //
 //export goFunctionCallback
 func goFunctionCallback(ctxref int, cbref int, thisAndArgs *C.ValuePtr, argsCount int, thisField0 C.int64_t) C.ValuePtr {
-	return goFunctionCallbackIn(ctxref, ctxref, cbref, thisAndArgs, argsCount, thisField0)
+	return goFunctionCallbackIn(ctxref, ctxref, cbref, thisAndArgs, nil, argsCount, thisField0, nil)
 }
 
 // goFunctionCallbackIn is goFunctionCallback with the context whose callback
 // table a table reference is looked up in named apart from the one the call
 // runs in: an interceptor runs in the realm that reached it, and its callback
-// is the realm's that made the object (snapshot.go).
+// is the realm's that made the object (snapshot.go). notes says what each of
+// thisAndArgs is, and release is the flag ReleaseAfter raises.
 //
 //export goFunctionCallbackIn
-func goFunctionCallbackIn(ctxref int, tableref int, cbref int, thisAndArgs *C.ValuePtr, argsCount int, thisField0 C.int64_t) C.ValuePtr {
+func goFunctionCallbackIn(ctxref int, tableref int, cbref int, thisAndArgs *C.ValuePtr, notes *C.ValueNote, argsCount int, thisField0 C.int64_t, release *C.int) C.ValuePtr {
 	ctx := getContext(ctxref)
 	if ctx == nil {
 		// The context has been closed since the function was made. The C++
@@ -171,18 +196,34 @@ func goFunctionCallbackIn(ctxref int, tableref int, cbref int, thisAndArgs *C.Va
 		return nil
 	}
 
-	this := *thisAndArgs
-	info := &FunctionCallbackInfo{
-		ctx:        ctx,
-		this:       &Object{&Value{ptr: this, ctx: ctx}},
-		args:       make([]*Value, argsCount),
-		thisField0: int64(thisField0),
-	}
+	frame := &callFrame{}
+	info := &frame.info
+	frame.recv = Value{ptr: *thisAndArgs, ctx: ctx}
+	frame.this.Value = &frame.recv
+	info.ctx = ctx
+	info.this = &frame.this
+	info.thisField0 = int64(thisField0)
+	info.release = release
 
+	vals := frame.vals[:]
+	if argsCount <= callFrameArgs {
+		info.args = frame.args[:argsCount:argsCount]
+	} else {
+		vals = make([]Value, argsCount)
+		info.args = make([]*Value, argsCount)
+	}
 	argv := (*[1 << 30]C.ValuePtr)(unsafe.Pointer(thisAndArgs))[1 : argsCount+1 : argsCount+1]
 	for i, v := range argv {
-		val := &Value{ptr: v, ctx: ctx}
-		info.args[i] = val
+		vals[i].ptr = v
+		vals[i].ctx = ctx
+		info.args[i] = &vals[i]
+	}
+	if notes != nil {
+		said := (*[1 << 30]C.ValueNote)(unsafe.Pointer(notes))[: argsCount+1 : argsCount+1]
+		frame.recv.note = said[0]
+		for i := range info.args {
+			vals[i].note = said[i+1]
+		}
 	}
 
 	tableCtx := ctx

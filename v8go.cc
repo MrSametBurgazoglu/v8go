@@ -2697,7 +2697,17 @@ static void FastFunctionTemplateCallback(
       break;
     case FastRetString: {
       Local<String> str;
-      if (String::NewFromUtf8(iso, ret.buf, NewStringType::kNormal, ret.len)
+      // ASCII, which nearly every name and value is, needs no decoding.
+      unsigned char high = 0;
+      for (int i = 0; i < ret.len; i++) {
+        high |= static_cast<unsigned char>(ret.buf[i]);
+      }
+      if ((high < 0x80
+               ? String::NewFromOneByte(
+                     iso, reinterpret_cast<const uint8_t*>(ret.buf),
+                     NewStringType::kNormal, ret.len)
+               : String::NewFromUtf8(iso, ret.buf, NewStringType::kNormal,
+                                     ret.len))
               .ToLocal(&str)) {
         rv.Set(str);
       }

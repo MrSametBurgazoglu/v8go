@@ -2816,20 +2816,17 @@ RtnValue ObjectTemplateNewWrapper(TemplatePtr ptr,
   return rtn;
 }
 
-RtnValue ObjectCloneWrapper(ValuePtr stamp,
-                            ContextPtr ctx,
-                            int32_t field,
-                            int64_t weak_token) {
+// cloneWrapper is ObjectCloneWrapper inside a scope already entered: the copy
+// and its tracked handle, or an empty one for a stamp that is no object.
+static Local<Object> cloneWrapper(m_ctx* ctx,
+                                  m_value* stamp,
+                                  int32_t field,
+                                  int64_t weak_token,
+                                  ValuePtr* handle) {
   Isolate* iso = ctx->iso;
-  Locker locker(iso);
-  Isolate::Scope isolate_scope(iso);
-  HandleScope handle_scope(iso);
-  ContextUse ctx_use(ctx);
-
-  RtnValue rtn = {};
   Local<Value> from = stamp->ptr.Get(iso);
   if (from.IsEmpty() || !from->IsObject()) {
-    return rtn;
+    return Local<Object>();
   }
   // A copy of the object's body under the same hidden class: no template
   // instantiation and no prototype transition to find, which is most of
@@ -2844,11 +2841,66 @@ RtnValue ObjectCloneWrapper(ValuePtr stamp,
   val->iso = iso;
   val->ctx = ctx;
   val->ptr = Global<Value>(iso, obj);
-  rtn.value = tracked_value(ctx, val);
+  *handle = tracked_value(ctx, val);
   if (weak_token != 0) {
     val->weak_token = weak_token;
     val->ptr.SetWeak(val, weakTokenCallback, WeakCallbackType::kParameter);
   }
+  return obj;
+}
+
+RtnValue ObjectCloneWrapper(ValuePtr stamp,
+                            ContextPtr ctx,
+                            int32_t field,
+                            int64_t weak_token) {
+  Isolate* iso = ctx->iso;
+  Locker locker(iso);
+  Isolate::Scope isolate_scope(iso);
+  HandleScope handle_scope(iso);
+  ContextUse ctx_use(ctx);
+
+  RtnValue rtn = {};
+  cloneWrapper(ctx, stamp, field, weak_token, &rtn.value);
+  return rtn;
+}
+
+RtnValue NewArrayOfWrappers(ContextPtr ctx, int n, WrapperItem* items) {
+  Isolate* iso = ctx->iso;
+  Locker locker(iso);
+  Isolate::Scope isolate_scope(iso);
+  ContextUse ctx_use(ctx);
+  // One scope for them all: a wrapper born weak is kept by its handle here
+  // until the array has it.
+  HandleScope handle_scope(iso);
+  Local<Context> local_ctx = ctx->ptr.Get(iso);
+  Context::Scope context_scope(local_ctx);
+  std::vector<Local<Value>> elements(n);
+  // The ones there already first: a weak one of them has nothing else to
+  // keep it while the copies are made.
+  for (int i = 0; i < n; i++) {
+    if (items[i].stamp == nullptr && items[i].value != nullptr) {
+      elements[i] = items[i].value->ptr.Get(iso);
+    }
+  }
+  for (int i = 0; i < n; i++) {
+    WrapperItem& item = items[i];
+    if (item.stamp != nullptr) {
+      elements[i] = cloneWrapper(ctx, item.stamp, item.field, item.weak_token,
+                                 &item.value);
+    } else if (item.value == nullptr && item.same >= 0 && item.same < i) {
+      elements[i] = elements[item.same];
+    }
+    if (elements[i].IsEmpty()) {
+      elements[i] = Undefined(iso);
+    }
+  }
+  RtnValue rtn = {};
+  m_value* val = new m_value;
+  val->id = 0;
+  val->iso = iso;
+  val->ctx = ctx;
+  val->ptr = Global<Value>(iso, Array::New(iso, elements.data(), n));
+  rtn.value = tracked_value(ctx, val);
   return rtn;
 }
 

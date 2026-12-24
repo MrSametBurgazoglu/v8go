@@ -483,3 +483,65 @@ func TestFastCallbackBufferGoesWithItsThread(t *testing.T) {
 		t.Errorf("%d result buffers left behind by %d retired threads, want at most 2", left, threads)
 	}
 }
+
+func TestNewArrayOfWrappers(t *testing.T) {
+	iso := v8.NewIsolate()
+	defer iso.Dispose()
+	ctx := v8.NewContext(iso)
+	defer ctx.Close()
+	tmpl := v8.NewObjectTemplate(iso)
+	tmpl.SetInternalFieldCount(1)
+	protoVal, err := ctx.RunScript("({ kind: 'k' })", "proto.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp, err := tmpl.NewWrapper(ctx, 0, protoVal, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	there, err := stamp.CloneWrapper(ctx, 5, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var strong, weak v8.Value
+	list, err := v8.NewArrayOfWrappers(ctx, []v8.WrapperItem{
+		{Value: there.Value}, {Stamp: stamp, Field: 6, Value: &strong}, {Stamp: stamp, Field: 7, Token: 77, Value: &weak},
+		{Same: 1}, {Same: -1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ctx.Global().Set("list", list); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctx.Global().Set("six", &strong); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ctx.RunScript(`[list.length, list[0] !== list[1], list[1] === list[3], list[1] === six,
+		list[4] === undefined, list[2].kind].join()`, "list.js")
+	if err != nil || got.String() != "5,true,true,true,true,k" {
+		t.Fatalf("the list is %v, %v", got, err)
+	}
+	// Value.Object would mint a second handle, a strong one.
+	for i, v := range []*v8.Value{there.Value, &strong, &weak} {
+		if field := (&v8.Object{Value: v}).GetInternalField(0); field.Int32() != int32(5+i) {
+			t.Errorf("wrapper %d has field %v", i, field)
+		}
+	}
+
+	// The weak one goes with the list, and says so; the others stay.
+	var gone []int64
+	v8.SetWeakTokensHandler(func(tokens []int64) { gone = append(gone, tokens...) })
+	defer v8.SetWeakTokensHandler(func([]int64) {})
+	list.Release()
+	if _, err := ctx.RunScript("list = undefined", "drop.js"); err != nil {
+		t.Fatal(err)
+	}
+	iso.LowMemoryNotification()
+	if len(gone) != 1 || gone[0] != 77 {
+		t.Errorf("collected %v, want 77 alone", gone)
+	}
+	if !strong.IsObject() {
+		t.Error("the strong one is no object after the collection")
+	}
+}

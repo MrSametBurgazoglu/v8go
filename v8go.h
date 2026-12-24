@@ -519,6 +519,24 @@ extern RtnValue ObjectCloneWrapper(ValuePtr stamp,
                                    int32_t field,
                                    int64_t weak_token);
 
+// WrapperItem is one element of NewArrayOfWrappers: the borrowed handle in
+// value; or with a stamp, a copy of it made as ObjectCloneWrapper makes one,
+// whose handle is put in value; or neither, for the same object as element
+// same.
+typedef struct {
+  ValuePtr value;
+  ValuePtr stamp;
+  int64_t weak_token;
+  int32_t field;
+  int32_t same;
+} WrapperItem;
+
+// NewArrayOfWrappers builds a JS array of wrappers, those made for it and
+// those there already, in one crossing.
+extern RtnValue NewArrayOfWrappers(ContextPtr ctx_ptr,
+                                   int n,
+                                   WrapperItem* items);
+
 // NewArrayOfValues builds a JS array of the given borrowed handles, holes for
 // the null ones, in one crossing.
 extern RtnValue NewArrayOfValues(ContextPtr ctx_ptr, int n, ValuePtr* vals);

@@ -343,15 +343,67 @@ func (o *ObjectTemplate) newWrapper(ctx *Context, field int32, proto *Value, key
 // for the copy to carry. A nonzero token makes the handle born token-weak,
 // under NewWeakWrapper's rule for the caller.
 func (o *Object) CloneWrapper(ctx *Context, field int32, token int64) (*Object, error) {
+	obj := &Object{new(Value)}
+	if err := o.CloneWrapperInto(ctx, field, token, obj.Value); err != nil {
+		return nil, err
+	}
+	return obj, nil
+}
+
+// CloneWrapperInto is CloneWrapper with the handle put in a Value the caller
+// has room for, in a record of its own, rather than in one made for it.
+func (o *Object) CloneWrapperInto(ctx *Context, field int32, token int64, into *Value) error {
 	rtn := C.ObjectCloneWrapper(o.ptr, ctx.ptr, C.int32_t(field), C.int64_t(token))
 	runtime.KeepAlive(o)
 	if rtn.value == nil {
 		if rtn.error.msg == nil {
-			return nil, errors.New("v8go: CloneWrapper of a value that is not an object")
+			return errors.New("v8go: CloneWrapper of a value that is not an object")
 		}
-		return nil, newJSError(rtn.error)
+		return newJSError(rtn.error)
 	}
-	return &Object{&Value{ptr: rtn.value, ctx: ctx, note: rtn.note}}, nil
+	*into = Value{ptr: rtn.value, ctx: ctx, note: rtn.note}
+	return nil
+}
+
+// WrapperItem is one element of NewArrayOfWrappers: the object behind Value;
+// or with a Stamp, a wrapper CloneWrapper would make of it with Field and
+// Token, whose handle is put in Value for the caller to keep; or with
+// neither, the same object as element Same.
+type WrapperItem struct {
+	Value *Value
+	Stamp *Object
+	Token int64
+	Field int32
+	Same  int32
+}
+
+// NewArrayOfWrappers builds a JS array of wrappers in one crossing, the ones
+// made for it and the ones there already. The array keeps them all, so one of
+// them may be weak, whether it was or is born so, provided nothing touched V8
+// since the caller read its handle.
+func NewArrayOfWrappers(ctx *Context, items []WrapperItem) (*Value, error) {
+	if len(items) == 0 {
+		return NewArrayOf(ctx, nil)
+	}
+	raw := make([]C.WrapperItem, len(items))
+	for i := range items {
+		item := &items[i]
+		raw[i].same = C.int32_t(item.Same)
+		if item.Stamp != nil {
+			raw[i].stamp = item.Stamp.ptr
+			raw[i].field, raw[i].weak_token = C.int32_t(item.Field), C.int64_t(item.Token)
+		} else if item.Value != nil {
+			raw[i].value = item.Value.ptr
+		}
+	}
+	rtn := C.NewArrayOfWrappers(ctx.ptr, C.int(len(items)), &raw[0])
+	for i := range items {
+		if items[i].Stamp != nil {
+			*items[i].Value = Value{ptr: raw[i].value, ctx: ctx}
+		}
+	}
+	runtime.KeepAlive(items)
+	return valueResult(ctx, rtn)
 }
 
 // NewArrayOf builds a JS array of the given handles in one crossing; a nil

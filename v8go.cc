@@ -166,6 +166,10 @@ struct m_ctx {
   // take a ContextPtr) or a Go callback dispatched for a function or
   // interceptor the context owns. See ContextInUse.
   int use_depth = 0;
+  // collected_tokens are the token-weak handles the collection now running
+  // has freed, on the isolate's internal context only: they go to the
+  // embedder in one call as it ends (deliverCollectedTokens).
+  std::vector<int64_t> collected_tokens;
   // freed is set when ContextFree ran while the context was in use: the
   // struct is then deleted by the last ContextUse to leave, not by the free.
   bool freed = false;
@@ -570,6 +574,7 @@ static MaybeLocal<Promise> hostImportModuleDynamically(
 static void hostInitializeImportMeta(Local<Context> context,
                                      Local<Module> module,
                                      Local<Object> meta);
+static void deliverCollectedTokens(Isolate* iso, GCType, GCCallbackFlags);
 static void finishIsolateInit(Isolate* iso) {
   Locker locker(iso);
   Isolate::Scope isolate_scope(iso);
@@ -583,6 +588,7 @@ static void finishIsolateInit(Isolate* iso) {
   ctx->ptr.Reset(iso, Context::New(iso));
   ctx->iso = iso;
   iso->SetData(0, ctx);
+  iso->AddGCEpilogueCallback(deliverCollectedTokens);
 }
 
 IsolatePtr NewIsolate() {
@@ -759,7 +765,10 @@ void IsolateDispose(IsolatePtr iso) {
   if (iso == nullptr) {
     return;
   }
-  ContextFree(isolateInternalContext(iso));
+  m_ctx* internal = isolateInternalContext(iso);
+  // Nothing the disposal collects may look for it (weakTokenCallback).
+  iso->SetData(0, nullptr);
+  ContextFree(internal);
   // A later isolate can be allocated at the same address.
   isolateExtensions().erase(iso);
 
@@ -2899,7 +2908,26 @@ static void weakTokenCallback(const WeakCallbackInfo<m_value>& info) {
     val->ctx->vals.remove(val);
   }
   delete val;
-  goWeakTokenCallback(token);
+  m_ctx* internal = static_cast<m_ctx*>(info.GetIsolate()->GetData(0));
+  if (internal != nullptr) {
+    internal->collected_tokens.push_back(token);
+    return;
+  }
+  goWeakTokensCallback(&token, 1);
+}
+
+// A collection that takes a page's list takes thousands of wrappers, and a
+// call into Go for each was most of what telling the embedder cost. Nothing
+// of the embedder's runs between a handle's callback and this one, both of
+// them inside the collection.
+static void deliverCollectedTokens(Isolate* iso, GCType, GCCallbackFlags) {
+  m_ctx* internal = static_cast<m_ctx*>(iso->GetData(0));
+  if (internal == nullptr || internal->collected_tokens.empty()) {
+    return;
+  }
+  std::vector<int64_t> tokens;
+  tokens.swap(internal->collected_tokens);
+  goWeakTokensCallback(tokens.data(), static_cast<int>(tokens.size()));
 }
 
 // contextWeakCallback runs when V8 collects a context ContextSetWeak made

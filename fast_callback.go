@@ -444,12 +444,23 @@ func setWeakAll(vals []*Value, onCollected []func(), releasing bool) {
 // type; the go.mod's language version predates atomic.Pointer).
 var weakTokenHandler atomic.Value
 
-type weakTokenFn func(int64)
+type weakTokenFn func([]int64)
 
 // SetWeakTokenHandler registers the process's handler for collected
 // token-weak handles. It runs on the collecting isolate's thread, inside the
 // garbage collection, and must not create handles or run script.
 func SetWeakTokenHandler(fn func(token int64)) {
+	SetWeakTokensHandler(func(tokens []int64) {
+		for _, token := range tokens {
+			fn(token)
+		}
+	})
+}
+
+// SetWeakTokensHandler is SetWeakTokenHandler for a handler that takes all a
+// collection freed at once, as the collection ends. tokens is borrowed for
+// the call.
+func SetWeakTokensHandler(fn func(tokens []int64)) {
 	weakTokenHandler.Store(weakTokenFn(fn))
 }
 
@@ -494,10 +505,10 @@ func (v *Value) ClearWeakToken() {
 	C.ValueClearWeak(v.ptr)
 }
 
-//export goWeakTokenCallback
-func goWeakTokenCallback(token C.int64_t) {
+//export goWeakTokensCallback
+func goWeakTokensCallback(tokens *C.int64_t, n C.int) {
 	if fn, _ := weakTokenHandler.Load().(weakTokenFn); fn != nil {
-		fn(int64(token))
+		fn(unsafe.Slice((*int64)(unsafe.Pointer(tokens)), int(n)))
 	}
 }
 

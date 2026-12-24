@@ -530,7 +530,7 @@ extern void ValuesSetWeak(int n, ValuePtr* ptrs, int releasing);
 extern void ValueSetWeakReleasing(ValuePtr ptr);
 // ValueSetWeakToken makes a handle weak with no Go-side callback of its own:
 // when V8 collects the value the handle is freed and token goes to the
-// process's weak token handler (goWeakTokenCallback).
+// process's weak token handler (goWeakTokensCallback).
 extern void ValueSetWeakToken(ValuePtr ptr, int64_t token);
 extern void ValuesSetWeakToken(int n, ValuePtr* ptrs, int64_t* tokens);
 // ValueDescribe is what ptr is (ValueNote).

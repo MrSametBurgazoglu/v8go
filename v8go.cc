@@ -329,7 +329,7 @@ struct m_value {
 
 namespace {
 struct ValuePool {
-  static const int kMax = 256;
+  static const int kMax = 2048;
   void* free[kMax];
   int n = 0;
   // A thread's end runs destructors in no useful order against a value freed

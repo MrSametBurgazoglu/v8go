@@ -14,12 +14,20 @@ import (
 	"fmt"
 	"io/ioutil"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 
 	v8 "github.com/MrSametBurgazoglu/v8go"
 )
 
 func ExampleFunctionTemplate_fetch() {
+	// A local server, so that the output does not depend on the network or on
+	// what a live page looks like today.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "<!DOCTYPE html>\n<title>v8go</title>\n")
+	}))
+	defer srv.Close()
+
 	iso := v8.NewIsolate()
 	defer iso.Dispose()
 	global := v8.NewObjectTemplate(iso)
@@ -32,6 +40,7 @@ func ExampleFunctionTemplate_fetch() {
 
 		go func() {
 			res, _ := http.Get(url)
+			defer res.Body.Close()
 			body, _ := ioutil.ReadAll(res.Body)
 			val, _ := v8.NewValue(iso, string(body))
 			resolver.Resolve(val)
@@ -42,7 +51,7 @@ func ExampleFunctionTemplate_fetch() {
 
 	ctx := v8.NewContext(iso, global)
 	defer ctx.Close()
-	val, _ := ctx.RunScript("fetch('https://github.com/robomotionio/v8go')", "")
+	val, _ := ctx.RunScript(fmt.Sprintf("fetch(%q)", srv.URL), "")
 	prom, _ := val.AsPromise()
 
 	// wait for the promise to resolve

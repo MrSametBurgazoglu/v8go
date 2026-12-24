@@ -125,6 +125,14 @@ func (o *Object) GetKey(key *Value) (*Value, error) {
 	return valueResult(o.ctx, rtn)
 }
 
+// KeyIsTrue is whether the property GetKey reads is `true`, read without
+// making a handle for it.
+func (o *Object) KeyIsTrue(key *Value) bool {
+	yes := C.ObjectKeyIsTrue(o.ptr, key.ptr) != 0
+	runtime.KeepAlive(key)
+	return yes
+}
+
 // SetPrivate sets a property keyed by a v8::Private named name. Script cannot
 // see it at all -- not by any key, not through Reflect.ownKeys or a Proxy --
 // which is what an embedder needs for a slot a page must never reach. The

@@ -5352,6 +5352,15 @@ RtnValue ObjectGetValueKey(ValuePtr ptr, ValuePtr key_ptr) {
   return rtn;
 }
 
+// ObjectKeyIsTrue is whether the property keyed by |key_ptr| is `true`: a flag
+// read without a handle for it. A read that throws answers no.
+int ObjectKeyIsTrue(ValuePtr ptr, ValuePtr key_ptr) {
+  LOCAL_OBJECT(ptr);
+  Local<Value> result;
+  return obj->Get(local_ctx, key_ptr->ptr.Get(iso)).ToLocal(&result) &&
+         result->IsTrue();
+}
+
 // A property keyed by a v8::Private: invisible to script entirely -- not
 // listed by Reflect.ownKeys or getOwnPropertySymbols, not reachable by any
 // key a script can build, not seen by a Proxy trap. Private::ForApi answers
@@ -5749,6 +5758,27 @@ RtnValue FunctionCall(ValuePtr ptr, ValuePtr recv, int argc, ValuePtr args[]) {
   rtnval->ctx = ctx;
   rtnval->ptr = Global<Value>(iso, result);
   rtn.value = tracked_value(ctx, rtnval);
+  describe(result, &rtn.note);
+  return rtn;
+}
+
+// FunctionCallBrief is FunctionCall for a caller that wants no more of the
+// result than what it is: no handle is made for it.
+RtnValue FunctionCallBrief(ValuePtr ptr,
+                           ValuePtr recv,
+                           int argc,
+                           ValuePtr args[]) {
+  LOCAL_VALUE(ptr)
+
+  RtnValue rtn = {};
+  Local<Function> fn = Local<Function>::Cast(value);
+  Local<Value> argv[argc];
+  buildCallArguments(iso, argv, argc, args);
+  Local<Value> result;
+  if (!fn->Call(local_ctx, recv->ptr.Get(iso), argc, argv).ToLocal(&result)) {
+    rtn.error = ExceptionError(try_catch, iso, local_ctx);
+    return rtn;
+  }
   describe(result, &rtn.note);
   return rtn;
 }

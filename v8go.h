@@ -818,6 +818,11 @@ extern RtnValue FunctionCall(ValuePtr ptr,
                              ValuePtr recv,
                              int argc,
                              ValuePtr argv[]);
+extern RtnValue FunctionCallBrief(ValuePtr ptr,
+                                  ValuePtr recv,
+                                  int argc,
+                                  ValuePtr argv[]);
+extern int ObjectKeyIsTrue(ValuePtr ptr, ValuePtr key);
 extern RtnValue FunctionCallInCreationContext(ValuePtr ptr,
                                               ValuePtr recv,
                                               int argc,

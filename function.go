@@ -39,6 +39,46 @@ func (fn *Function) Call(recv Valuer, args ...Valuer) (*Value, error) {
 	return valueResult(fn.ctx, rtn)
 }
 
+// Brief is what a call's result was, where that is all the caller wants:
+// nothing was made for the value itself, so there is nothing to release.
+type Brief struct{ note C.ValueNote }
+
+// Boolean is the result when it was a boolean or a 32-bit integer, as
+// Value.Boolean reads those, and false for anything else.
+func (b Brief) Boolean() bool {
+	return b.note.kind&(C.NoteBool|C.NoteInt32) != 0 && b.note.num != 0
+}
+
+// Int32 is the result when it was a 32-bit integer or a boolean, else 0.
+func (b Brief) Int32() int32 {
+	if b.note.kind&(C.NoteBool|C.NoteInt32) == 0 {
+		return 0
+	}
+	return int32(b.note.num)
+}
+
+// CallBrief is Call for a result that is a flag, a small number or of no
+// interest: the crossing that makes it a handle's owner and the one that
+// frees it are spared.
+func (fn *Function) CallBrief(recv *Value, args ...*Value) (Brief, error) {
+	if fn == nil || fn.Value == nil || fn.ctx == nil || getContext(fn.ctx.ref) == nil {
+		return Brief{}, errors.New("v8go: the function's context has been closed")
+	}
+	var argptr *C.ValuePtr
+	if len(args) > 0 {
+		cArgs := make([]C.ValuePtr, len(args))
+		for i, arg := range args {
+			cArgs[i] = arg.ptr
+		}
+		argptr = &cArgs[0]
+	}
+	rtn := C.FunctionCallBrief(fn.ptr, recv.ptr, C.int(len(args)), argptr)
+	if rtn.error.msg != nil {
+		return Brief{}, newJSError(rtn.error)
+	}
+	return Brief{rtn.note}, nil
+}
+
 // CallInCreationContext is Call with the function's own context entered:
 // the context V8 reports as entered while it runs -- HTML's entry realm for
 // a callback -- is the function's, not that of the context holding the

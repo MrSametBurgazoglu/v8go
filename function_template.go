@@ -37,11 +37,24 @@ type FunctionCallbackInfo struct {
 // callFrame is what one call hands its callback, in one allocation: the info,
 // the receiver, and the values of a call of few arguments.
 type callFrame struct {
+	callHead
+	args [callFrameArgs]*Value
+	vals [callFrameArgs]Value
+}
+
+// shortCallFrame is callFrame for a call of one argument or none, which a
+// getter's and most methods' are: half the size, made and cleared per call.
+type shortCallFrame struct {
+	callHead
+	args [1]*Value
+	vals [1]Value
+}
+
+// callHead is what both begin with.
+type callHead struct {
 	info FunctionCallbackInfo
 	this Object
 	recv Value
-	args [callFrameArgs]*Value
-	vals [callFrameArgs]Value
 }
 
 const callFrameArgs = 4
@@ -196,8 +209,21 @@ func goFunctionCallbackIn(ctxref int, tableref int, cbref int, thisAndArgs *C.Va
 		return nil
 	}
 
-	frame := &callFrame{}
+	var frame *callHead
+	var vals []Value
+	var args []*Value
+	switch {
+	case argsCount <= 1:
+		short := &shortCallFrame{}
+		frame, vals, args = &short.callHead, short.vals[:], short.args[:argsCount:argsCount]
+	case argsCount <= callFrameArgs:
+		whole := &callFrame{}
+		frame, vals, args = &whole.callHead, whole.vals[:], whole.args[:argsCount:argsCount]
+	default:
+		frame, vals, args = &callHead{}, make([]Value, argsCount), make([]*Value, argsCount)
+	}
 	info := &frame.info
+	info.args = args
 	frame.recv = Value{ptr: *thisAndArgs, ctx: ctx}
 	frame.this.Value = &frame.recv
 	info.ctx = ctx
@@ -205,13 +231,6 @@ func goFunctionCallbackIn(ctxref int, tableref int, cbref int, thisAndArgs *C.Va
 	info.thisField0 = int64(thisField0)
 	info.release = release
 
-	vals := frame.vals[:]
-	if argsCount <= callFrameArgs {
-		info.args = frame.args[:argsCount:argsCount]
-	} else {
-		vals = make([]Value, argsCount)
-		info.args = make([]*Value, argsCount)
-	}
 	argv := (*[1 << 30]C.ValuePtr)(unsafe.Pointer(thisAndArgs))[1 : argsCount+1 : argsCount+1]
 	for i, v := range argv {
 		vals[i].ptr = v

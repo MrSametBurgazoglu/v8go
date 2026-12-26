@@ -514,6 +514,15 @@ func (i *Isolate) Dispose() {
 	wasmCodeGenerationChecks.Delete(i.ptr)
 	C.IsolateDispose(i.ptr)
 	i.ptr = nil
+	// Nothing calls back from here on. A template holds its isolate and has a
+	// finalizer, and a callback that refers to a template made the three a
+	// cycle, which Go never finalizes: the isolate stayed, with every callback
+	// registered on it and all they refer to.
+	i.cbMutex.Lock()
+	i.cbs, i.fastCbs = nil, nil
+	atomic.StorePointer(&i.cbDir, nil)
+	i.cbMutex.Unlock()
+	i.fastInfos, i.snapshotTemplates = nil, nil
 }
 
 // ThrowException schedules an exception to be thrown when returning to
@@ -680,6 +689,10 @@ func (i *Isolate) CallbackCount() int {
 // unregisterCallback forgets a callback a released template registered.
 func (i *Isolate) unregisterCallback(ref int) {
 	i.cbMutex.Lock()
+	if i.ptr == nil {
+		i.cbMutex.Unlock()
+		return // Dispose let go of all of them
+	}
 	delete(i.cbs, ref)
 	delete(i.fastCbs, ref)
 	i.publishCallback(ref, nil, 0)

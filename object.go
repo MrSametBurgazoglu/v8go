@@ -28,6 +28,7 @@ func (o *Object) MethodCall(methodName string, args ...Valuer) (*Value, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer prop.Release()
 	fn, err := prop.AsFunction()
 	if err != nil {
 		return nil, err
@@ -35,17 +36,20 @@ func (o *Object) MethodCall(methodName string, args ...Valuer) (*Value, error) {
 	return fn.Call(o, args...)
 }
 
-func coerceValue(iso *Isolate, val interface{}) (*Value, error) {
+// coerceValue is val as a value. minted says that it was made here, of a Go
+// primitive, and is for the caller to release: V8 copies what it is given, and
+// nothing else would ever let go of the handle.
+func coerceValue(iso *Isolate, val interface{}) (value *Value, minted bool, err error) {
 	switch v := val.(type) {
 	case string, int32, uint32, int64, uint64, float64, bool, *big.Int:
 		// ignoring error as code cannot reach the error state as we are already
 		// validating the new value types in this case statement
 		value, _ := NewValue(iso, v)
-		return value, nil
+		return value, true, nil
 	case Valuer:
-		return v.value(), nil
+		return v.value(), false, nil
 	default:
-		return nil, fmt.Errorf("v8go: unsupported object property type `%T`", v)
+		return nil, false, fmt.Errorf("v8go: unsupported object property type `%T`", v)
 	}
 }
 
@@ -54,9 +58,12 @@ func coerceValue(iso *Isolate, val interface{}) (*Value, error) {
 // If the value passed is a Go supported primitive (string, int32, uint32, int64, uint64, float64, big.Int)
 // then a *Value will be created and set as the value property.
 func (o *Object) Set(key string, val interface{}) error {
-	value, err := coerceValue(o.ctx.iso, val)
+	value, minted, err := coerceValue(o.ctx.iso, val)
 	if err != nil {
 		return err
+	}
+	if minted {
+		defer value.Release()
 	}
 
 	ckey := C.CString(key)
@@ -70,9 +77,12 @@ func (o *Object) Set(key string, val interface{}) error {
 // If the value passed is a Go supported primitive (string, int32, uint32, int64, uint64, float64, big.Int)
 // then a *Value will be created and set as the value property.
 func (o *Object) SetIdx(idx uint32, val interface{}) error {
-	value, err := coerceValue(o.ctx.iso, val)
+	value, minted, err := coerceValue(o.ctx.iso, val)
 	if err != nil {
 		return err
+	}
+	if minted {
+		defer value.Release()
 	}
 
 	C.ObjectSetIdx(o.ptr, C.uint32_t(idx), value.ptr)
@@ -83,10 +93,13 @@ func (o *Object) SetIdx(idx uint32, val interface{}) error {
 // SetInternalField sets the value of an internal field for an ObjectTemplate instance.
 // Panics if the index isn't in the range set by (*ObjectTemplate).SetInternalFieldCount.
 func (o *Object) SetInternalField(idx uint32, val interface{}) error {
-	value, err := coerceValue(o.ctx.iso, val)
+	value, minted, err := coerceValue(o.ctx.iso, val)
 
 	if err != nil {
 		return err
+	}
+	if minted {
+		defer value.Release()
 	}
 
 	o.note = C.ValueNote{}
@@ -109,9 +122,12 @@ func (o *Object) InternalFieldCount() uint32 {
 // with the same coercion as Set. A Symbol.for(...) key is how an embedder
 // keeps a slot on an object that getOwnPropertyNames does not list.
 func (o *Object) SetKey(key *Value, val interface{}) error {
-	value, err := coerceValue(o.ctx.iso, val)
+	value, minted, err := coerceValue(o.ctx.iso, val)
 	if err != nil {
 		return err
+	}
+	if minted {
+		defer value.Release()
 	}
 	C.ObjectSetValueKey(o.ptr, key.ptr, value.ptr)
 	runtime.KeepAlive(key)
@@ -138,9 +154,12 @@ func (o *Object) KeyIsTrue(key *Value) bool {
 // which is what an embedder needs for a slot a page must never reach. The
 // same name answers the same private throughout the isolate.
 func (o *Object) SetPrivate(name string, val interface{}) error {
-	value, err := coerceValue(o.ctx.iso, val)
+	value, minted, err := coerceValue(o.ctx.iso, val)
 	if err != nil {
 		return err
+	}
+	if minted {
+		defer value.Release()
 	}
 	cname := C.CString(name)
 	defer C.free(unsafe.Pointer(cname))

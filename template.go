@@ -100,6 +100,7 @@ func (t *template) Set(name string, val interface{}, attributes ...PropertyAttri
 		if err != nil {
 			return fmt.Errorf("v8go: unable to create new value: %v", err)
 		}
+		defer newVal.Release()
 		C.TemplateSetValue(t.ptr, cname, newVal.ptr, C.int(attrs))
 	case *ObjectTemplate:
 		C.TemplateSetTemplate(t.ptr, cname, v.ptr, C.int(attrs))
@@ -143,6 +144,7 @@ func (t *template) SetPrivate(name string, val interface{}, attributes ...Proper
 		if err != nil {
 			return fmt.Errorf("v8go: unable to create new value: %v", err)
 		}
+		defer newVal.Release()
 		ptr = newVal.ptr
 	}
 	cname := C.CString(name)

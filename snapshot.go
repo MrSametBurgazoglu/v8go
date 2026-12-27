@@ -224,6 +224,95 @@ type templateLog struct {
 	// derived is a recording's instance and prototype templates, reached
 	// through the ones it made; they hold handles too.
 	derived []*template
+	// quick is, while replaying a stretch this process has replayed under the
+	// full check before, the code of each callback that replay registered;
+	// code collects them during a full one. See quickReplay.
+	quick   []callbackCode
+	code    []callbackCode
+	isQuick bool
+	nextCB  int
+	inner   uintptr
+	// rec and from name the stretch a full replay proves (EndReplay).
+	rec  *Recording
+	from int
+}
+
+// A quick replay.
+//
+// Every frame's runtime replays the construction of its templates, and the
+// full check takes the stack of each callback and template: two thirds of a
+// replay, for a stretch the same process has already replayed. So a replay
+// that passes the full check leaves the code of every callback it registered
+// (the function's entry point, and its wrapped function's where the embedder
+// names it, CallbackWraps), and later replays of the stretch compare that
+// instead of the stack. Changes to templates are checked as fully as ever --
+// template, operation, name and value -- which is what ties each callback's
+// template to the name it is installed under. A quick replay that differs
+// answers ErrQuickReplay and forgets what the full one left, so that the
+// embedder's next attempt is a full one.
+type callbackCode struct{ outer, inner uintptr }
+
+// ErrQuickReplay is EndReplay's answer (wrapped) when a replay checked the
+// quick way differed from the one it was compared with. The replay may be
+// tried again: it is then checked in full.
+var ErrQuickReplay = errors.New("v8go: the quick replay differed")
+
+// quickReplays counts the replays that passed the quick check.
+var quickReplays atomic.Int64
+
+// QuickReplays is how many replays this process has checked the quick way and
+// passed. For tests: an embedder whose construction a quick replay never
+// passes reads it standing still.
+func QuickReplays() int64 { return quickReplays.Load() }
+
+// CallbackWraps says that the next callback registered on this isolate is a
+// wrapper around fn, a function: what tells it from the wrapper's other uses
+// in a quick replay. Nothing outside a replay.
+func (i *Isolate) CallbackWraps(fn interface{}) {
+	if l := i.log; l != nil && l.replay {
+		l.inner = reflect.ValueOf(fn).Pointer()
+	}
+}
+
+// callback is the 'C' event of a replay or recording.
+func (l *templateLog) callback(cb interface{}) {
+	if !l.replay {
+		l.event('C', "", nil)
+		return
+	}
+	code := callbackCode{reflect.ValueOf(cb).Pointer(), l.inner}
+	l.inner = 0
+	if !l.isQuick {
+		l.code = append(l.code, code)
+		l.event('C', "", nil)
+		return
+	}
+	if !l.quickEvent('C') {
+		return
+	}
+	if l.nextCB >= len(l.quick) || l.quick[l.nextCB] != code {
+		l.err = fmt.Errorf("%w: callback %d is another function", ErrQuickReplay, l.nextCB+1)
+		return
+	}
+	l.nextCB++
+}
+
+// quickEvent checks that the next recorded event is of kind, and takes it.
+func (l *templateLog) quickEvent(kind byte) bool {
+	if l.err != nil {
+		return false
+	}
+	if l.next >= len(l.events) {
+		l.err = fmt.Errorf("%w: it went past the recording", ErrQuickReplay)
+		return false
+	}
+	want := &l.events[l.next]
+	l.next++
+	if want.isTemplate != (kind == 'T') || want.mutation {
+		l.err = fmt.Errorf("%w: event %d is of another kind", ErrQuickReplay, l.next-1)
+		return false
+	}
+	return true
 }
 
 // BeginRecording starts logging this isolate's template construction under
@@ -241,6 +330,30 @@ type Recording struct {
 	// kinds[i] says whether templates[i] is a FunctionTemplate.
 	kinds   []bool
 	derived []*template
+	// proven is, by its first event, the callback code of each stretch a
+	// full replay passed (callbackCode).
+	provenMu sync.Mutex
+	proven   map[int][]callbackCode
+}
+
+func (r *Recording) provenAt(from int) []callbackCode {
+	r.provenMu.Lock()
+	defer r.provenMu.Unlock()
+	return r.proven[from]
+}
+
+// prove files what a full replay from from registered; nil forgets it.
+func (r *Recording) prove(from int, code []callbackCode) {
+	r.provenMu.Lock()
+	defer r.provenMu.Unlock()
+	if code == nil {
+		delete(r.proven, from)
+		return
+	}
+	if r.proven == nil {
+		r.proven = map[int][]callbackCode{}
+	}
+	r.proven[from] = code
 }
 
 // Templates is how many templates the recording made.
@@ -322,7 +435,10 @@ func (i *Isolate) BeginReplayFrom(table *CallbackTable, rec *Recording, from, to
 	table.base = base
 	table.mu.Unlock()
 	i.log = &templateLog{table: table, replay: true, snapshot: i.snapshotTemplates,
-		events: rec.events[from:to:to], nextTmpl: first, first: first}
+		events: rec.events[from:to:to], nextTmpl: first, first: first, rec: rec, from: from}
+	if code := rec.provenAt(from); code != nil {
+		i.log.quick, i.log.isQuick = code, true
+	}
 	return nil
 }
 
@@ -348,8 +464,23 @@ func (i *Isolate) EndReplay() error {
 	if log == nil {
 		return errors.New("v8go: no replay in progress")
 	}
+	if log.err == nil && log.isQuick && log.next != len(log.events) {
+		log.err = fmt.Errorf("%w: it made %d of %d templates and callbacks", ErrQuickReplay, log.next, len(log.events))
+	}
 	if log.err != nil {
+		if log.isQuick {
+			log.rec.prove(log.from, nil)
+			if !errors.Is(log.err, ErrQuickReplay) {
+				log.err = fmt.Errorf("%w: %w", ErrQuickReplay, log.err)
+			}
+		}
 		return log.err
+	}
+	if log.isQuick {
+		quickReplays.Add(1)
+	}
+	if log.rec != nil && !log.isQuick && log.next == len(log.events) && len(log.code) > 0 {
+		log.rec.prove(log.from, log.code)
 	}
 	if log.next != len(log.events) {
 		return fmt.Errorf("v8go: replay made %d of the recording's %d templates and callbacks", log.next, len(log.events))
@@ -675,7 +806,7 @@ func callerSiteAt(skip int) string {
 // recording or replaying, into the isolate otherwise.
 func (i *Isolate) registerFunction(cb FunctionCallback) int {
 	if l := i.log; l != nil {
-		l.event('C', "", nil)
+		l.callback(cb)
 		return -l.table.add(cb)
 	}
 	return i.registerCallback(cb)
@@ -683,7 +814,7 @@ func (i *Isolate) registerFunction(cb FunctionCallback) int {
 
 func (i *Isolate) registerFast(cb FastCallback) int {
 	if l := i.log; l != nil {
-		l.event('C', "", nil)
+		l.callback(cb)
 		return -l.table.add(cb)
 	}
 	return i.registerFastCallback(cb)
@@ -713,6 +844,23 @@ func (t *template) mutate(op string, parts func() []string) bool {
 			return false
 		}
 		return true
+	}
+	if l.replay && l.err == nil && l.next < len(l.events) && l.events[l.next].key != 0 {
+		// The detail's hash without the detail: it is wanted as text only to
+		// report a divergence, which the slow way below then does.
+		h := fnvString(fnvString(fnvString(uint64(fnvOffset), "M"), op), "(")
+		h = fnvString(h, t.logID)
+		var ps []string
+		if parts != nil {
+			ps = parts()
+			for _, p := range ps {
+				h = fnvString(fnvString(h, "|"), p)
+			}
+		}
+		if fnvString(h, ")") == l.events[l.next].key {
+			l.next++
+			return !t.replayed
+		}
 	}
 	detail := op + "(" + t.logID
 	if parts != nil {
@@ -788,7 +936,11 @@ func (i *Isolate) newTemplate(create func() C.TemplatePtr, cbref int, function b
 		l.event('T', "", t)
 		return t
 	}
-	l.event('T', "", nil)
+	if l.isQuick {
+		l.quickEvent('T')
+	} else {
+		l.event('T', "", nil)
+	}
 	if l.err != nil || l.nextTmpl >= len(l.snapshot) {
 		if l.err == nil {
 			l.err = fmt.Errorf("v8go: replay asked for template %d of %d at %s", l.nextTmpl+1, len(l.snapshot), callerSite())

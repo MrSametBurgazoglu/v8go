@@ -1,6 +1,7 @@
 package v8go
 
 import (
+	"errors"
 	"runtime"
 	"strings"
 	"testing"
@@ -333,5 +334,99 @@ func TestSnapshotFreedBlobMakesNoIsolate(t *testing.T) {
 	if iso, err := NewIsolateFromStartupBlob(shared, IsolateOptions{}); err == nil {
 		iso.Dispose()
 		t.Fatal("a freed blob made an isolate")
+	}
+}
+
+// buildPairSurface sets two callbacks, each through one wrapper, which a
+// replay can only tell apart by what they wrap.
+func buildPairSurface(iso *Isolate, first, second FunctionCallback, named bool) *ObjectTemplate {
+	wrap := func(fn FunctionCallback) *FunctionTemplate {
+		if named {
+			iso.CallbackWraps(fn)
+		}
+		return NewFunctionTemplate(iso, func(info *FunctionCallbackInfo) *Value { return fn(info) })
+	}
+	global := NewObjectTemplate(iso)
+	_ = global.Set("first", wrap(first))
+	_ = global.Set("second", wrap(second))
+	return global
+}
+
+// The second replay of a stretch in a process is checked the quick way: by
+// each callback's code instead of its call stack. It must bind the same
+// closures, refuse another function, another value and another shape, and
+// after a refusal leave the next attempt to the full check.
+func TestSnapshotSecondReplayIsQuickAndStillChecked(t *testing.T) {
+	SetSnapshotSiteRoots(buildPairSurface)
+	defer SetSnapshotSiteRoots()
+	answer := func(s string) FunctionCallback {
+		return func(info *FunctionCallbackInfo) *Value {
+			v, _ := NewValue(info.Context().Isolate(), s)
+			return v
+		}
+	}
+	other := func(info *FunctionCallbackInfo) *Value { return nil }
+
+	creator := NewSnapshotCreator()
+	ciso := creator.Isolate()
+	ciso.BeginRecording(NewCallbackTable())
+	ctx := NewContext(ciso, buildPairSurface(ciso, answer("a"), answer("b"), true))
+	rec := ciso.EndRecording()
+	blob, err := creator.CreateBlobContexts([]*Context{ctx}, rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared, err := NewStartupBlob(blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	iso, err := NewIsolateFromStartupBlob(shared, IsolateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer iso.Dispose()
+	n := len(rec.events)
+	replay := func(build func()) (*CallbackTable, bool, error) {
+		table := NewCallbackTable()
+		if err := iso.BeginReplayFrom(table, rec, 0, n, 0); err != nil {
+			t.Fatal(err)
+		}
+		quick := iso.log.isQuick
+		build()
+		return table, quick, iso.EndReplay()
+	}
+	good := func(a, b string) func() {
+		return func() { buildPairSurface(iso, answer(a), answer(b), true) }
+	}
+	if _, quick, err := replay(good("1", "2")); err != nil || quick {
+		t.Fatalf("the first replay: quick %v, %v", quick, err)
+	}
+	for _, pair := range [][2]string{{"3", "4"}, {"5", "6"}} {
+		table, quick, err := replay(good(pair[0], pair[1]))
+		if err != nil || !quick {
+			t.Fatalf("a later replay: quick %v, %v", quick, err)
+		}
+		ctx, err := NewContextFromSnapshotAt(iso, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx.SetCallbackTable(table)
+		got, err := ctx.RunScript("first() + second()", "t.js")
+		if err != nil || got.String() != pair[0]+pair[1] {
+			t.Errorf("the quick replay's closures answered %v (%v), want %s", got, err, pair[0]+pair[1])
+		}
+		ctx.Close()
+	}
+	for name, build := range map[string]func(){
+		"another function": func() { buildPairSurface(iso, answer("a"), other, true) },
+		"another value":    func() { buildPairSurface(iso, answer("a"), answer("b"), true).Set("third", "x") },
+		"a short one":      func() { NewObjectTemplate(iso) },
+	} {
+		if _, quick, err := replay(build); !quick || !errors.Is(err, ErrQuickReplay) {
+			t.Errorf("%s: quick %v, %v", name, quick, err)
+		}
+		if _, quick, err := replay(good("a", "b")); quick || err != nil {
+			t.Errorf("after %s, the next replay: quick %v, %v", name, quick, err)
+		}
 	}
 }

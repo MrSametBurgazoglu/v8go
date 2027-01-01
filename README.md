@@ -323,6 +323,33 @@ and select your pushed branch eg. `v8_upgrade/<v8-version>`.
 1) Once built, this should open 3 PRs against your branch to add the `libv8.a` for Linux (for x86_64) and macOS for x86_64 and arm64; merge
 these PRs into your branch. You are now ready to raise the PR against `master` with the latest version of V8.
 
+#### What to check by hand: `CodeWaiting`
+
+`CodeWaiting` in `v8go.cc` uses a part of V8 that is not public API: the class
+`v8::internal::StackGuard`, which `v8go.cc` declares itself.
+
+- **What it does.** V8 compiles hot functions on background threads and sets a
+  flag in the isolate's stack guard when the code is ready. An outermost
+  `v8::Locker` clears those flags, and v8go takes one for each call from Go. A
+  compile that ended between two calls was therefore never put to use, and its
+  memory (70 MB on one page) was not freed. `CodeWaiting` reads three flags
+  before the lock is taken and asks for them again after.
+- **Why it is not in Go.** The `Locker` is taken and the flags are lost inside
+  one C++ function. By the time Go runs again there is nothing left to read.
+- **What can go wrong.** If V8 removes or renames the two functions, the build
+  stops at the linker. If V8 only renumbers the flags, **everything still
+  builds** and V8 is asked for the wrong thing.
+
+So with every new V8 version:
+
+1) Compare `INSTALL_CODE`, `INSTALL_BASELINE_CODE` and `INSTALL_MAGLEV_CODE` in
+   V8's `src/execution/stack-guard.h` with the numbers at the top of `v8go.cc`
+   (bits 2, 3 and 9 in V8 15.6), and that `CheckInterrupt` and
+   `RequestInterrupt` still take one flag.
+1) Check that `include/v8-internal.h` still has `kIsolateStackGuardOffset`.
+1) Run `go test -run TestCodeFinishedBetweenCallsIsTaken`. It fails when the
+   compiled code is not taken over. It does not replace the first step.
+
 ### Flushing after C/C++ standard library printing for debugging
 
 When using the C/C++ standard library functions for printing (e.g. `printf`), then the output will be buffered by default.

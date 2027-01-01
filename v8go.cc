@@ -27,7 +27,8 @@
 
 // V8 finishes optimised code on threads of its own and asks the isolate's
 // thread to take it over through the stack guard. This is the part of that
-// class the archive exports; see CodeWaiting.
+// class the archive exports; see CodeWaiting. It is not public API: compare the
+// flags with V8's src/execution/stack-guard.h at every V8 upgrade (README).
 namespace v8 {
 namespace internal {
 class StackGuard final {

@@ -68,6 +68,8 @@ The build.py GN arg choices balance V8's defaults against the ABI reality of the
 
 Current V8: see `deps/v8_version`. V8 mandates C++20 and builds with clang on every platform — on Windows that means clang-cl driven by `is_clang=true, target_os="win"` in `deps/build.py`. Submodules `deps/v8` and `deps/depot_tools` are only needed when rebuilding V8 (`git submodule update --init --recursive`).
 
+**At every V8 upgrade, check `CodeWaiting` (`v8go.cc`) by hand.** It relies on V8's internal `StackGuard`, whose flag numbers are copied into `v8go.cc`; renumbered flags still build. README "What to check by hand: `CodeWaiting`" has the steps.
+
 This repository has no CI workflows. V8 builds are done locally: see `deps/BUILDING-LIBV8.md`.
 
 ## Conventions specific to this project

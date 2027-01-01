@@ -25,6 +25,24 @@
 #include "v8-extension.h"
 #include "v8-inspector.h"
 
+// V8 finishes optimised code on threads of its own and asks the isolate's
+// thread to take it over through the stack guard. This is the part of that
+// class the archive exports; see CodeWaiting.
+namespace v8 {
+namespace internal {
+class StackGuard final {
+ public:
+  enum InterruptFlag : uint32_t {
+    INSTALL_CODE = 1 << 2,
+    INSTALL_BASELINE_CODE = 1 << 3,
+    INSTALL_MAGLEV_CODE = 1 << 9,
+  };
+  bool CheckInterrupt(InterruptFlag flag);
+  void RequestInterrupt(InterruptFlag flag);
+};
+}  // namespace internal
+}  // namespace v8
+
 using namespace v8;
 
 auto default_platform = platform::NewDefaultPlatform();
@@ -513,6 +531,54 @@ extern "C" {
 
 /********** Isolate **********/
 
+// CodeWaiting keeps V8's word that code is ready across a Locker.
+//
+// A background compile that finishes sets a flag in the isolate's stack guard,
+// and the next script to run sees it, puts the code in use and frees what the
+// compile held. A Locker that is a thread's outermost one clears every flag
+// first (ThreadManager::RestoreThread, StackGuard::InitThread). An embedder
+// that holds the lock throughout never notices; here it is taken for each call
+// from Go, so a compile that finished between two calls was forgotten: its
+// function went on running slow code and its zone stayed, until another one
+// happened to finish during a call or a full collection threw both away. On a
+// page at rest that was 70 MB.
+//
+// So the flags are read before the lock is taken and asked for again after.
+class CodeWaiting {
+ public:
+  explicit CodeWaiting(Isolate* iso)
+      : guard_(reinterpret_cast<internal::StackGuard*>(
+            reinterpret_cast<char*>(iso) +
+            internal::Internals::kIsolateStackGuardOffset)) {
+    if (!guard_->CheckInterrupt(kAny)) {
+      return;
+    }
+    for (auto flag : kFlags) {
+      if (guard_->CheckInterrupt(flag)) {
+        waiting_ |= flag;
+      }
+    }
+  }
+  // restore asks again, with the lock held.
+  void restore() {
+    for (auto flag : kFlags) {
+      if (waiting_ & flag) {
+        guard_->RequestInterrupt(flag);
+      }
+    }
+  }
+
+ private:
+  static constexpr internal::StackGuard::InterruptFlag kFlags[] = {
+      internal::StackGuard::INSTALL_CODE,
+      internal::StackGuard::INSTALL_BASELINE_CODE,
+      internal::StackGuard::INSTALL_MAGLEV_CODE};
+  static constexpr auto kAny = static_cast<internal::StackGuard::InterruptFlag>(
+      kFlags[0] | kFlags[1] | kFlags[2]);
+  internal::StackGuard* guard_;
+  uint32_t waiting_ = 0;
+};
+
 // IsolateEntry is a Locker and an Isolate::Scope, or nothing when this thread
 // is already inside the isolate: a binding that asks V8 something from within
 // a callback. An isolate is only ever entered here behind its Locker, so one
@@ -521,9 +587,11 @@ class IsolateEntry {
  public:
   explicit IsolateEntry(Isolate* iso) {
     if (Isolate::TryGetCurrent() != iso) {
+      CodeWaiting code(iso);
       new (&locker_) Locker(iso);
       iso->Enter();
       iso_ = iso;
+      code.restore();
     }
   }
   ~IsolateEntry() {
